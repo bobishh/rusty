@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { parseRustyDeploySpec } from './deploy_release.mjs';
 import { deployRustyArtifact } from './deploy_release.mjs';
 import { fetchRustyDeployConfig } from './fetch_deploy_config.mjs';
-import { verifyLiveRelease } from './deploy_release.mjs';
+import { kamalImageConfig, verifyLiveRelease } from './deploy_release.mjs';
 
 test('live release accepts configured browser discovery and signed-request preflight', async () => {
   const artifact = { sourceSha: 'a'.repeat(40), binarySha256: 'b'.repeat(64), readers: {} };
@@ -27,6 +27,26 @@ test('live release accepts configured browser discovery and signed-request prefl
     return new Response(null, { headers: { 'access-control-allow-origin': origin,
       'access-control-allow-methods': 'GET,POST,PUT', 'access-control-allow-headers': 'content-type' } });
   }, [origin]), /Browser proof headers unavailable/);
+});
+
+test('hosted relay rollout checks the advertised origin and browser probe', async () => {
+  const origin = 'https://rusty.example';
+  const browserOrigin = 'https://tincanban.example';
+  const artifact = { sourceSha: 'a'.repeat(40), binarySha256: 'b'.repeat(64), readers: {} };
+  let probeStatus = 200;
+  const headers = { 'access-control-allow-origin': browserOrigin, 'access-control-allow-methods': 'GET,PUT',
+    'access-control-allow-headers': 'authorization,content-type,x-rusty-identity-proof' };
+  const fetcher = async url => {
+    if (url.endsWith('/health')) return Response.json({ status: 'ok', buildSha: artifact.sourceSha, artifactSha256: artifact.binarySha256 });
+    if (url.endsWith('/.well-known/mesh-lighthouse')) {
+      return Response.json({ capabilities: { irohRelay: { version: 1, url: origin } } }, { headers });
+    }
+    if (url.endsWith('/ping')) return new Response(null, { status: probeStatus, headers });
+    return new Response(null, { headers });
+  };
+  await verifyLiveRelease(origin, artifact, fetcher, [browserOrigin], true);
+  probeStatus = 502;
+  await assert.rejects(verifyLiveRelease(origin, artifact, fetcher, [browserOrigin], true), /Relay probe unavailable/);
 });
 
 test('deployment config parser is exported from the release adapter', () => {
@@ -109,11 +129,15 @@ test('failed live reader-floor verification restores the previous writer', async
     `image: "<%= ENV['DOCKER_REGISTRY_USERNAME'] %>/mesh-lighthouse"`,
     'service: mesh-lighthouse',
     'proxy:',
+    'env:',
+    '  clear:',
+    '    RUSTY_PUBLIC_ORIGIN: https://rusty.example',
     'accessories:',
     'volumes:',
     '  - mesh_lighthouse_blind_20261008:/data',
     '  clickhouse:',
   ].join('\n');
+  assert.match(kamalImageConfig(config, 'ghcr.io/bobishh/rusty', undefined, true), /^    RUSTY_HOST_IROH_RELAY: "1"$/m);
   const artifact = {
     image: `ghcr.io/bobishh/rusty@${digest}`,
     binarySha256: 'd'.repeat(64),

@@ -1,4 +1,5 @@
 """Given durable storage, verify a blind/public service preserves its identity on restart."""
+import http.client
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import urllib.error
 import urllib.request
 
 
-def run_once(binary, directory, relay_origin=None):
+def run_once(binary, directory, relay_origin=None, hosted_relay=False):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -24,6 +25,10 @@ def run_once(binary, directory, relay_origin=None):
     environment["RUSTY_PUBLIC_ORIGIN"] = origin
     if relay_origin:
         environment["RUSTY_IROH_RELAY_ORIGIN"] = relay_origin
+    if hosted_relay:
+        environment["RUSTY_HOST_IROH_RELAY"] = "1"
+        environment["RUSTY_CORS_ORIGINS"] = "https://test-tincanban.example"
+        relay_origin = origin
     with tempfile.TemporaryFile() as logs:
         child = subprocess.Popen(
             [str(binary), str(directory), f"127.0.0.1:{port}"],
@@ -77,6 +82,27 @@ def run_once(binary, directory, relay_origin=None):
             assert descriptor["publicOrigin"] == origin, descriptor
             advertised_relay = capabilities.get("irohRelay")
             assert advertised_relay == ({"version": 1, "url": relay_origin} if relay_origin else None), advertised_relay
+            if hosted_relay:
+                with urllib.request.urlopen(origin + "/ping", timeout=2) as response:
+                    assert response.status == 200
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                try:
+                    connection.request("GET", "/relay", headers={
+                        "Origin": environment["RUSTY_CORS_ORIGINS"], "Connection": "Upgrade", "Upgrade": "websocket",
+                        "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version": "13",
+                        "Sec-WebSocket-Protocol": "iroh-relay-v2",
+                    })
+                    upgraded = connection.getresponse()
+                    assert upgraded.status == 101, upgraded.status
+                    assert upgraded.getheader("Sec-WebSocket-Protocol") == "iroh-relay-v2"
+                finally:
+                    connection.close()
+                try:
+                    request = urllib.request.Request(origin + "/relay", headers={"Origin": "https://unconfigured.example"})
+                    urllib.request.urlopen(request, timeout=2)
+                    raise AssertionError("Unconfigured browser origin must not reach the relay")
+                except urllib.error.HTTPError as error:
+                    assert error.code == 403, error
             return descriptor["service"]
         except BaseException:
             logs.seek(0)
@@ -99,5 +125,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="rusty-process-smoke-") as directory:
         first = run_once(binary, Path(directory))
         second = run_once(binary, Path(directory), "https://relay.example.test")
-        assert first == second, "Restart changed the durable service identity"
+        third = run_once(binary, Path(directory), hosted_relay=True)
+        assert first == second == third, "Restart changed the durable service identity"
     print("Blind storage, public publication and durable restart passed")

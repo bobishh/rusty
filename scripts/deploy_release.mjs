@@ -1,4 +1,6 @@
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { request as httpsRequest } from 'node:https';
 import { readFileSync, writeFileSync, unlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
@@ -21,7 +23,7 @@ export function rustyReleaseTag(releaseId) {
   return `release-${releaseId}`;
 }
 
-export function kamalImageConfig(source, repository, keyFile) {
+export function kamalImageConfig(source, repository, keyFile, hostIrohRelay = false) {
   if (!/^ghcr\.io\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository ?? '')) throw new Error('Invalid sealed Rusty image repository');
   const imageLine = /^image: "<%= ENV\['DOCKER_REGISTRY_USERNAME'\] %>\/mesh-lighthouse"$/gm;
   const matches = [...source.matchAll(imageLine)];
@@ -30,6 +32,13 @@ export function kamalImageConfig(source, repository, keyFile) {
     !/^volumes:\n  - mesh_lighthouse_blind_20261008:\/data$/m.test(source) ||
     !/^  clickhouse:$/m.test(source)) throw new Error('Pinned Rusty Kamal config differs from the preserved production service');
   let config = source.replace(imageLine, `image: "${repository.slice('ghcr.io/'.length)}"`);
+  if (hostIrohRelay) {
+    const clearEnv = /^env:\n  clear:\n/gm;
+    if ([...config.matchAll(clearEnv)].length !== 1 || /^    RUSTY_HOST_IROH_RELAY:/m.test(config)) {
+      throw new Error('Pinned Rusty Kamal config has no unambiguous relay environment');
+    }
+    config = config.replace(clearEnv, '$&    RUSTY_HOST_IROH_RELAY: "1"\n');
+  }
   if (keyFile) {
     if (!/^\/[A-Za-z0-9_./-]+$/.test(keyFile) || keyFile.split('/').includes('..') || /^ssh:$/m.test(config)) {
       throw new Error('Kamal deployment requires a safe SSH key path and no conflicting SSH config');
@@ -138,7 +147,7 @@ function verifyOnHost(run, spec, version, artifact) {
   return assertRustyRuntimeImageReceipt(receipt, artifact);
 }
 
-export async function verifyLiveRelease(origin, artifact, fetcher = fetch, browserOrigins = deploymentConfig.browserOrigins ?? []) {
+export async function verifyLiveRelease(origin, artifact, fetcher = fetch, browserOrigins = deploymentConfig.browserOrigins ?? [], expectHostedRelay = false) {
   const response = await fetcher(`${origin}/health`, { redirect: 'error', signal: AbortSignal.timeout(20000) });
   if (!response.ok) throw new Error(`Rusty health returned ${response.status}`);
   const health = await response.json();
@@ -148,10 +157,10 @@ export async function verifyLiveRelease(origin, artifact, fetcher = fetch, brows
   for (const [schema, floor] of Object.entries(artifact.readers)) {
     if ((health.readers?.[schema] ?? 0) < floor) throw new Error(`Rusty reader floor missing: ${schema}`);
   }
-  for (const browserOrigin of browserOrigins) await verifyBrowserAccess(origin, browserOrigin, fetcher);
+  for (const browserOrigin of browserOrigins) await verifyBrowserAccess(origin, browserOrigin, fetcher, expectHostedRelay);
 }
 
-async function verifyBrowserAccess(origin, browserOrigin, fetcher) {
+async function verifyBrowserAccess(origin, browserOrigin, fetcher, expectHostedRelay) {
   const browser = new URL(browserOrigin);
   if (browser.protocol !== 'https:' || browser.origin !== browserOrigin) throw new Error('Invalid deployment browser origin');
   const discovery = await fetcher(`${origin}/.well-known/mesh-lighthouse`, {
@@ -161,7 +170,20 @@ async function verifyBrowserAccess(origin, browserOrigin, fetcher) {
     if (!discovery.ok || discovery.headers.get('access-control-allow-origin') !== browserOrigin) {
       throw new Error(`Browser origin unavailable: ${browserOrigin}`);
     }
-  } finally { await discovery.body?.cancel(); }
+    if (expectHostedRelay) {
+      const relay = (await discovery.json()).capabilities?.irohRelay;
+      if (relay?.version !== 1 || relay.url !== origin) throw new Error('Rusty did not advertise its hosted relay');
+    }
+  } finally { if (!discovery.bodyUsed) await discovery.body?.cancel(); }
+  if (expectHostedRelay) {
+    const probe = await fetcher(`${origin}/ping`, { headers: { Origin: browserOrigin },
+      redirect: 'error', signal: AbortSignal.timeout(10000) });
+    try {
+      if (!probe.ok || probe.headers.get('access-control-allow-origin') !== browserOrigin) {
+        throw new Error(`Relay probe unavailable: ${browserOrigin}`);
+      }
+    } finally { await probe.body?.cancel(); }
+  }
   const preflight = await fetcher(`${origin}/v2/scopes/deployment-browser-check/objects/check`, {
     method: 'OPTIONS', headers: { Origin: browserOrigin, 'Access-Control-Request-Method': 'PUT',
       'Access-Control-Request-Headers': 'authorization,content-type,x-rusty-identity-proof' },
@@ -175,6 +197,29 @@ async function verifyBrowserAccess(origin, browserOrigin, fetcher) {
       throw new Error(`Browser proof headers unavailable: ${browserOrigin}`);
     }
   } finally { await preflight.body?.cancel(); }
+}
+
+function verifyRelayUpgrade(origin, browserOrigin) {
+  return new Promise((resolve, reject) => {
+    const protocol = 'iroh-relay-v2';
+    const request = httpsRequest(new URL('/relay', origin), {
+      signal: AbortSignal.timeout(10000),
+      headers: { Origin: browserOrigin, Connection: 'Upgrade', Upgrade: 'websocket',
+        'Sec-WebSocket-Key': randomBytes(16).toString('base64'), 'Sec-WebSocket-Version': '13',
+        'Sec-WebSocket-Protocol': protocol },
+    });
+    request.once('error', reject);
+    request.once('response', response => {
+      response.resume();
+      reject(new Error(`Rusty relay did not upgrade HTTP: ${response.statusCode}`));
+    });
+    request.once('upgrade', (response, socket) => {
+      socket.destroy();
+      if (response.statusCode === 101 && response.headers['sec-websocket-protocol'] === protocol) resolve();
+      else reject(new Error('Rusty relay did not negotiate the Iroh WebSocket protocol'));
+    });
+    request.end();
+  });
 }
 
 async function waitForRestoredHealth(origin, fetcher = fetch) {
@@ -209,7 +254,8 @@ export async function deployRustyArtifact(artifact, releaseId, rawSpec = process
   const originalConfig = ports.readConfig ? ports.readConfig(baseConfig) : readFileSync(baseConfig, 'utf8');
   const pinnedConfig = run('git', ['-C', infraDirectory, 'show', `${spec.configSha}:${spec.configFile}`]);
   if (pinnedConfig !== originalConfig) throw new Error('Rusty Kamal config file differs from its pinned commit');
-  const deployedConfig = kamalImageConfig(originalConfig, repository, process.env.RUSTY_SSH_KEY_FILE);
+  const hostIrohRelay = deploymentConfig.hostIrohRelay === true;
+  const deployedConfig = kamalImageConfig(originalConfig, repository, process.env.RUSTY_SSH_KEY_FILE, hostIrohRelay);
   const token = process.env.GH_TOKEN;
   if (!token) throw new Error('GitHub package credentials are required for the Rusty release image tag');
   run('docker', ['login', 'ghcr.io', '--username', process.env.GITHUB_ACTOR ?? 'github-actions', '--password-stdin'], { input: `${token}\n` });
@@ -232,7 +278,11 @@ export async function deployRustyArtifact(artifact, releaseId, rawSpec = process
       receipt = verifyOnHost(run, spec, version, artifact);
       if (!receipt.repoDigests.includes(`ghcr.io/bobishh/rusty@${sourceDigest}`)) throw new Error('Running Rusty image differs from the sealed release digest');
       if (ports.verifyLive) await ports.verifyLive(spec.origin, artifact);
-      else await verifyLiveRelease(spec.origin, artifact, ports.fetch ?? fetch);
+      else {
+        const browserOrigins = deploymentConfig.browserOrigins ?? [];
+        await verifyLiveRelease(spec.origin, artifact, ports.fetch ?? fetch, browserOrigins, hostIrohRelay);
+        if (hostIrohRelay) await verifyRelayUpgrade(spec.origin, browserOrigins[0]);
+      }
     } catch (error) {
       try {
         const previous = storageHandoff(run, spec, releaseId, 'restore');

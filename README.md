@@ -15,10 +15,15 @@ cargo build --release --locked
 
 This starts loopback HTTP with an empty CORS allowlist. Configure exact public origins only when integrating a client or hosting the service; see the [protocol and operations reference](docs/storage-protocol-and-operations.md).
 
-Set `RUSTY_IROH_RELAY_ORIGIN` to advertise a separately running Iroh relay for
-browser signaling and peer sessions. Use the HTTPS origin of the relay, or a
-loopback HTTP origin in development. The Rusty discovery descriptor exposes
-this address as `capabilities.irohRelay`. Clients can opt in to that relay.
+Set `RUSTY_HOST_IROH_RELAY=1` to run an Iroh relay beside Rusty. The relay itself
+listens on loopback. Rusty serves the relay's `/ping` and WebSocket `/relay`
+routes at its public origin, with browser upgrade origins taken from
+`RUSTY_CORS_ORIGINS`. Production activation checks both the relay discovery
+and the WebSocket upgrade on the existing Rusty address.
+
+Alternatively, set `RUSTY_IROH_RELAY_ORIGIN` to advertise a separately running
+Iroh relay using its HTTPS origin, or loopback HTTP in development. In either
+case clients discover the relay through `capabilities.irohRelay`.
 
 ## Relationship to the product
 

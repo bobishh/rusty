@@ -1,4 +1,6 @@
 //! Rusty is a blind storage peer. Application execution lives outside this binary.
+mod hosted_relay;
+
 use match_lighthouse::blind;
 use match_lighthouse::telemetry::{Config as TelemetryConfig, Level, Telemetry};
 
@@ -48,6 +50,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Err(std::env::VarError::NotPresent) => None,
         Err(error) => return Err(error.into()),
     };
+    let host_relay = matches!(std::env::var("RUSTY_HOST_IROH_RELAY").as_deref(), Ok("1"));
+    if host_relay && relay_origin.is_some() {
+        return Err("Configure a hosted or an external Iroh relay, not both".into());
+    }
+    let hosted_relay = if host_relay {
+        Some(hosted_relay::HostedRelay::start().await?)
+    } else {
+        None
+    };
+    let relay_origin = if host_relay {
+        Some(origin.clone())
+    } else {
+        relay_origin
+    };
     let origins = std::env::var("RUSTY_CORS_ORIGINS")
         .or_else(|_| std::env::var("LIGHTHOUSE_CORS_ORIGINS"))
         .unwrap_or_default()
@@ -55,7 +71,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
-        .collect();
+        .collect::<Vec<_>>();
     let max_scope_bytes = match std::env::var("RUSTY_MAX_SCOPE_BYTES") {
         Ok(value) => value.parse::<u64>()?,
         Err(std::env::VarError::NotPresent) => 1024 * 1024 * 1024,
@@ -89,6 +105,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "identity_authority_enforcement": store.identity_authority_enforcement(),
         }),
     );
+    let relay_router = hosted_relay
+        .as_ref()
+        .map(|relay| relay.router(&origins))
+        .transpose()?;
     let app = blind::router_with_relay(
         store,
         origin,
@@ -96,11 +116,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         telemetry.clone(),
         relay_origin.as_deref(),
     )?;
+    let app = if let Some(relay_router) = relay_router {
+        app.merge(relay_router)
+    } else {
+        app
+    };
     let server = axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await;
+    if let Some(relay) = hosted_relay {
+        relay.shutdown().await;
+    }
     telemetry.shutdown();
     server?;
     Ok(())

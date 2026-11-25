@@ -16,6 +16,9 @@ path = "src/main.rs"
 axum = "0.8"
 base64 = "0.22"
 hmac = "0.12"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+iroh-relay = { version = "=0.98.0", default-features = false, features = ["server"] }
 meta-mesh-core = { git = "https://github.com/bobishh/meta-mesh.git", rev = "9d92a478495b471bf6a8075dcf23e77b412473cc" }
 rand = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
