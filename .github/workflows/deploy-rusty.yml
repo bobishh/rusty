@@ -90,6 +90,14 @@ jobs:
           run-id: ${{ steps.source.outputs.run_id }}
       - name: Verify release seal and executable bytes
         run: python3 scripts/verify_release.py .release/rusty
+      - name: Read relay policy from the selected source revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.source.outputs.sha }}
+          path: .release-source/rusty
+          sparse-checkout: release/deployment-config.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Prepare read-only GitHub configuration access
         env:
           RUSTY_DEPLOY_CONFIG_SSH_KEY: ${{ secrets.RUSTY_DEPLOY_CONFIG_SSH_KEY }}
@@ -134,6 +142,8 @@ jobs:
           } > "$DEPLOY_CONFIG_DIR/.kamal/secrets"
           chmod 600 "$DEPLOY_CONFIG_DIR/.kamal/secrets"
       - name: Deploy sealed image with existing-volume handoff
+        env:
+          RUSTY_SOURCE_CONFIG: .release-source/rusty/release/deployment-config.json
         run: node scripts/deploy_release.mjs .release/rusty/artifact.json "$(node -p "JSON.parse(require('fs').readFileSync('.release/rusty/artifact.json')).artifactSha256")"
       - uses: actions/upload-artifact@v6
         if: always()

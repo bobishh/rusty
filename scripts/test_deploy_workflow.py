@@ -3,6 +3,12 @@ import unittest
 
 
 class DeployWorkflowTests(unittest.TestCase):
+    def test_relay_enablement_uses_the_selected_artifact_revision_for_rollback(self):
+        workflow = (Path(__file__).parents[1] / ".github/workflows/deploy-rusty.yml").read_text()
+        self.assertIn("ref: ${{ steps.source.outputs.sha }}", workflow)
+        self.assertIn("path: .release-source/rusty", workflow)
+        self.assertIn("RUSTY_SOURCE_CONFIG: .release-source/rusty/release/deployment-config.json", workflow)
+
     def test_rusty_owns_immutable_deploy_and_rollback_workflow(self):
         workflow = (Path(__file__).parents[1] / ".github/workflows/deploy-rusty.yml").read_text()
         self.assertIn("rusty-release-${{ steps.source.outputs.sha }}-${{ steps.source.outputs.attempt }}", workflow)

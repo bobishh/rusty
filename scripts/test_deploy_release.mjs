@@ -192,6 +192,22 @@ test('failed live reader-floor verification restores the previous writer', async
     assert.ok(calls.some(([command, args]) => command === 'kamal' && args[0] === 'app' && args[1] === 'boot'));
     assert.ok(!calls.some(([command, args]) => command === 'kamal' && args[0] === 'deploy'), 'activation must not delete and pull the prepared image again after stopping storage');
     calls.length = 0;
+    await deployRustyArtifact(artifact, 'a'.repeat(64), spec, {
+      run,
+      hostIrohRelay: false,
+      readConfig: () => config,
+      writeConfig: (_path, value) => assert.doesNotMatch(value, /RUSTY_HOST_IROH_RELAY/),
+      unlinkConfig: () => {},
+      fetch: async (url, init) => {
+        if (url.endsWith('/health')) return Response.json({ status: 'ok', buildSha: artifact.sourceSha,
+          artifactSha256: artifact.binarySha256, readers: artifact.readers });
+        assert.ok(url.endsWith('/.well-known/mesh-lighthouse') || init?.method === 'OPTIONS');
+        return new Response(null, { headers: { 'access-control-allow-origin': init.headers.Origin,
+          'access-control-allow-methods': 'GET,PUT', 'access-control-allow-headers': 'authorization,content-type,x-rusty-identity-proof' } });
+      },
+    });
+    assert.ok(!calls.some(([command, args]) => command === 'kamal' && args[0] === 'app' && args[1] === 'start'));
+    calls.length = 0;
     await assert.rejects(deployRustyArtifact(artifact, 'a'.repeat(64), spec, {
       run: (command, args, options) => {
         if (command === 'ssh' && options?.input?.includes('docker --config "$config_dir" pull')) throw new Error('registry unavailable');

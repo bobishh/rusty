@@ -254,7 +254,7 @@ export async function deployRustyArtifact(artifact, releaseId, rawSpec = process
   const originalConfig = ports.readConfig ? ports.readConfig(baseConfig) : readFileSync(baseConfig, 'utf8');
   const pinnedConfig = run('git', ['-C', infraDirectory, 'show', `${spec.configSha}:${spec.configFile}`]);
   if (pinnedConfig !== originalConfig) throw new Error('Rusty Kamal config file differs from its pinned commit');
-  const hostIrohRelay = deploymentConfig.hostIrohRelay === true;
+  const hostIrohRelay = ports.hostIrohRelay ?? (deploymentConfig.hostIrohRelay === true);
   const deployedConfig = kamalImageConfig(originalConfig, repository, process.env.RUSTY_SSH_KEY_FILE, hostIrohRelay);
   const token = process.env.GH_TOKEN;
   if (!token) throw new Error('GitHub package credentials are required for the Rusty release image tag');
@@ -304,5 +304,8 @@ export async function deployRustyArtifact(artifact, releaseId, rawSpec = process
 if (process.argv[1] && import.meta.url === new URL(`file://${resolve(process.argv[1])}`).href) {
   const [artifactPath, releaseId] = process.argv.slice(2);
   const artifact = JSON.parse(readFileSync(artifactPath, 'utf8'));
-  await deployRustyArtifact(artifact, releaseId);
+  const sourceConfig = process.env.RUSTY_SOURCE_CONFIG
+    ? JSON.parse(readFileSync(process.env.RUSTY_SOURCE_CONFIG, 'utf8'))
+    : deploymentConfig;
+  await deployRustyArtifact(artifact, releaseId, undefined, { hostIrohRelay: sourceConfig.hostIrohRelay === true });
 }
