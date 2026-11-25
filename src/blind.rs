@@ -4803,6 +4803,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 struct HttpState {
     store: BlindStore,
     origin: String,
+    relay_origin: Option<String>,
 }
 fn bearer(headers: &HeaderMap) -> Result<String, ApiError> {
     headers
@@ -4822,13 +4823,45 @@ pub fn router_with_telemetry(
     origins: Vec<String>,
     telemetry: Telemetry,
 ) -> Result<Router, String> {
+    router_with_relay(store, origin, origins, telemetry, None)
+}
+
+fn iroh_relay_origin(input: &str) -> Result<String, String> {
+    let invalid =
+        || "Set RUSTY_IROH_RELAY_ORIGIN to an HTTPS relay origin, or HTTP on loopback".to_owned();
+    let url = reqwest::Url::parse(input).map_err(|_| invalid())?;
+    let is_loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !(url.scheme() == "https" || (is_loopback && url.scheme() == "http"))
+        || url.path() != "/"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+pub fn router_with_relay(
+    store: BlindStore,
+    origin: String,
+    origins: Vec<String>,
+    telemetry: Telemetry,
+    relay_origin: Option<&str>,
+) -> Result<Router, String> {
+    let relay_origin = relay_origin.map(iroh_relay_origin).transpose()?;
     let cors_origins = origins
         .iter()
         .map(|value| value.parse())
         .collect::<Result<Vec<axum::http::HeaderValue>, _>>()
         .map_err(|_| "Invalid CORS origin")?;
     let service_page = crate::service_ui::page(&origins)?;
-    let state = HttpState { store, origin };
+    let state = HttpState {
+        store,
+        origin,
+        relay_origin,
+    };
     Ok(Router::new()
         .route(
             "/",
@@ -5231,14 +5264,16 @@ async fn discovery(State(state): State<HttpState>) -> Result<Json<Value>, ApiErr
             "Service identity unavailable",
         )
     })?;
-    Ok(Json(
-        json!({"protocolVersions": [2], "publicOrigin": state.origin, "displayName": "Rusty", "buildSha": crate::build_identity::build_sha(),
+    let mut descriptor = json!({"protocolVersions": [2], "publicOrigin": state.origin, "displayName": "Rusty", "buildSha": crate::build_identity::build_sha(),
             "artifactSha256": crate::build_identity::artifact_sha256(), "sdkSha": crate::build_identity::sdk_sha(),
             "readers": {"scopePolicy": 2, "managementPolicy": 2, "archiveStorage": 1, "publicBoardPublication": 1},
         "service": {"serviceId": service_id, "publicKey": public_key},
         "identityAuthorityEnforcement": state.store.identity_authority_enforcement(),
-        "capabilities": {"modes": ["blind"], "encryptedObjectReplication": true, "applicationWrites": false, "classification": false, "publicBoardPublication":{"version":1,"presentationVersion":1,"fieldConfigurationVersion":1,"deliveryVersion":1},"snapshotCheckpoints":{"version":1,"observedSequence":true},"scopeManagement":{"version":1},"personManagement":{"version":1},"scopeEnrollmentRetry":{"version":1},"deviceAccessRestoration":{"version":1},"identityCatalogAccess":{"version":1,"maximumEntries":8,"maximumResponseBytes":393216,"maximumCiphertextBytes":49152},"encryptedBlobs":{"version":1,"maximumCiphertextBytes":1048592},"blobCoverage":{"version":1,"maximumObjects":33},"encryptedArchives":{"version":1,"maximumCiphertextBytes":262160},"archiveCoverageBatches":{"version":1,"maximumObjects":64},"archiveCoverageAggregates":{"version":1,"maximumChildren":8,"maximumHeight":31},"writerPolicy":{"version":1,"maximumWriterVersion":2}}}),
-    ))
+        "capabilities": {"modes": ["blind"], "encryptedObjectReplication": true, "applicationWrites": false, "classification": false, "publicBoardPublication":{"version":1,"presentationVersion":1,"fieldConfigurationVersion":1,"deliveryVersion":1},"snapshotCheckpoints":{"version":1,"observedSequence":true},"scopeManagement":{"version":1},"personManagement":{"version":1},"scopeEnrollmentRetry":{"version":1},"deviceAccessRestoration":{"version":1},"identityCatalogAccess":{"version":1,"maximumEntries":8,"maximumResponseBytes":393216,"maximumCiphertextBytes":49152},"encryptedBlobs":{"version":1,"maximumCiphertextBytes":1048592},"blobCoverage":{"version":1,"maximumObjects":33},"encryptedArchives":{"version":1,"maximumCiphertextBytes":262160},"archiveCoverageBatches":{"version":1,"maximumObjects":64},"archiveCoverageAggregates":{"version":1,"maximumChildren":8,"maximumHeight":31},"writerPolicy":{"version":1,"maximumWriterVersion":2}}});
+    if let Some(url) = state.relay_origin {
+        descriptor["capabilities"]["irohRelay"] = json!({ "version": 1, "url": url });
+    }
+    Ok(Json(descriptor))
 }
 
 async fn public_challenge(

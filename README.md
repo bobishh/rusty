@@ -15,6 +15,11 @@ cargo build --release --locked
 
 This starts loopback HTTP with an empty CORS allowlist. Configure exact public origins only when integrating a client or hosting the service; see the [protocol and operations reference](docs/storage-protocol-and-operations.md).
 
+Set `RUSTY_IROH_RELAY_ORIGIN` to advertise a separately running Iroh relay for
+browser signaling and peer sessions. Use the HTTPS origin of the relay, or a
+loopback HTTP origin in development. The Rusty discovery descriptor exposes
+this address as `capabilities.irohRelay`. Clients can opt in to that relay.
+
 ## Relationship to the product
 
 Tincanban is a client of Rusty; MetaMesh handles peer identity and readable replication. Rusty does not join the board's Automerge sync, act as a board Editor, classify job submissions, fetch job pages, or process email. Storage access does not grant board access. Removing a board grant does not erase plaintext or keys already obtained; disconnecting one device does not revoke stored credentials.

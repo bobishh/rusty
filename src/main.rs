@@ -43,6 +43,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Err("Set RUSTY_PUBLIC_ORIGIN to the external HTTPS origin; HTTP is allowed only on loopback".into());
     }
     let origin = public_origin.origin().ascii_serialization();
+    let relay_origin = match std::env::var("RUSTY_IROH_RELAY_ORIGIN") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.into()),
+    };
     let origins = std::env::var("RUSTY_CORS_ORIGINS")
         .or_else(|_| std::env::var("LIGHTHOUSE_CORS_ORIGINS"))
         .unwrap_or_default()
@@ -84,7 +89,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "identity_authority_enforcement": store.identity_authority_enforcement(),
         }),
     );
-    let app = blind::router_with_telemetry(store, origin, origins, telemetry.clone())?;
+    let app = blind::router_with_relay(
+        store,
+        origin,
+        origins,
+        telemetry.clone(),
+        relay_origin.as_deref(),
+    )?;
     let server = axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

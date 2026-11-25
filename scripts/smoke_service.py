@@ -12,7 +12,7 @@ import urllib.error
 import urllib.request
 
 
-def run_once(binary, directory):
+def run_once(binary, directory, relay_origin=None):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -22,6 +22,8 @@ def run_once(binary, directory):
         if not key.startswith(("RUSTY_", "LIGHTHOUSE_"))
     }
     environment["RUSTY_PUBLIC_ORIGIN"] = origin
+    if relay_origin:
+        environment["RUSTY_IROH_RELAY_ORIGIN"] = relay_origin
     with tempfile.TemporaryFile() as logs:
         child = subprocess.Popen(
             [str(binary), str(directory), f"127.0.0.1:{port}"],
@@ -73,6 +75,8 @@ def run_once(binary, directory):
             assert capabilities["classification"] is False, capabilities
             assert capabilities["publicBoardPublication"]["version"] == 1, capabilities
             assert descriptor["publicOrigin"] == origin, descriptor
+            advertised_relay = capabilities.get("irohRelay")
+            assert advertised_relay == ({"version": 1, "url": relay_origin} if relay_origin else None), advertised_relay
             return descriptor["service"]
         except BaseException:
             logs.seek(0)
@@ -94,6 +98,6 @@ if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="rusty-process-smoke-") as directory:
         first = run_once(binary, Path(directory))
-        second = run_once(binary, Path(directory))
+        second = run_once(binary, Path(directory), "https://relay.example.test")
         assert first == second, "Restart changed the durable service identity"
     print("Blind storage, public publication and durable restart passed")

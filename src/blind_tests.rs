@@ -98,6 +98,7 @@ async fn purpose_update_waits_for_scope_readers_before_committing() {
         State(HttpState {
             store: store.clone(),
             origin: origin.into(),
+            relay_origin: None,
         }),
         RoutePath(scope.into()),
         Json(request),
