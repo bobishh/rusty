@@ -422,7 +422,6 @@ async fn given_signed_but_invalid_summary_metadata_when_aggregated_then_reject_u
         ("height", json!(31)),
         ("height", json!(32)),
         ("objectCount", json!(0)),
-        ("objectCount", json!(9_007_199_254_740_992u64)),
         ("objectCount", json!(1)),
         ("setDigest", json!("-".repeat(43))),
         ("rootCovered", json!("true")),
@@ -451,6 +450,25 @@ async fn given_signed_but_invalid_summary_metadata_when_aggregated_then_reject_u
         .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
+    let mut unsafe_count = base.clone();
+    unsafe_count["objectCount"] = json!(9_007_199_254_740_992u64);
+    assert!(sign_json_envelope(&store.seed, unsafe_count.clone(), &service_id, DOMAIN).is_err());
+    let mut unsafe_receipt = serde_json::to_value(
+        sign_json_envelope(&store.seed, base.clone(), &service_id, DOMAIN).unwrap(),
+    )
+    .unwrap();
+    unsafe_receipt["payload"] = unsafe_count;
+    assert_eq!(
+        post_aggregate(
+            &client,
+            &origin,
+            READ_TOKEN,
+            &aggregate_request(&root, vec![unsafe_receipt], "aggregate-unsafe-count-0001"),
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST,
+    );
     let mut large = base;
     large["objectCount"] = json!(9_007_199_254_740_991u64);
     let mut next = large.clone();

@@ -81,10 +81,10 @@ fn validate_blob(object: &BlindObject, scope: &str) -> Result<(), String> {
 }
 
 impl BlindStore {
-    fn blob_coverage(
+    fn blob_coverage<'a>(
         &self,
         scope: &str,
-        token: &str,
+        token: impl Into<StorageAuthorization<'a>>,
         request: CoverageRequest,
     ) -> Result<SignedEnvelope<Value>, String> {
         let _guard = self.lock.lock().map_err(|_| "Storage lock unavailable")?;
@@ -158,10 +158,10 @@ impl BlindStore {
         self.save_blob_for_writer(scope, token, object, request_id, legacy_writer_version())
     }
 
-    pub(super) fn save_blob_for_writer(
+    pub(super) fn save_blob_for_writer<'a>(
         &self,
         scope: &str,
-        token: &str,
+        token: impl Into<StorageAuthorization<'a>>,
         object: BlindObject,
         request_id: &str,
         writer_version: u8,
@@ -254,15 +254,14 @@ fn storage_failure(message: String) -> ApiError {
 pub(super) async fn coverage(
     State(state): State<HttpState>,
     RoutePath(scope): RoutePath<String>,
-    headers: HeaderMap,
+    token: StorageAuthorization<'static>,
     Json(request): Json<CoverageRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     request
         .validate()
         .map_err(|message| failure(StatusCode::BAD_REQUEST, &message))?;
-    let token = bearer(&headers)?;
     let receipt =
-        tokio::task::spawn_blocking(move || state.store.blob_coverage(&scope, &token, request))
+        tokio::task::spawn_blocking(move || state.store.blob_coverage(&scope, token, request))
             .await
             .map_err(|_| failure(StatusCode::SERVICE_UNAVAILABLE, "Storage unavailable"))?
             .map_err(storage_failure)?;
@@ -276,10 +275,10 @@ pub(super) async fn upload(
     State(state): State<HttpState>,
     RoutePath((scope, object_id)): RoutePath<(String, String)>,
     headers: HeaderMap,
+    token: StorageAuthorization<'static>,
     Query(query): Query<WriterQuery>,
     Json(object): Json<BlindObject>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let token = bearer(&headers)?;
     let request_id = headers
         .get("x-rusty-request-id")
         .and_then(|value| value.to_str().ok())
@@ -301,7 +300,7 @@ pub(super) async fn upload(
     let receipt = tokio::task::spawn_blocking(move || {
         state
             .store
-            .save_blob_for_writer(&scope, &token, object, &request_id, writer_version)
+            .save_blob_for_writer(&scope, token, object, &request_id, writer_version)
     })
     .await
     .map_err(|_| failure(StatusCode::SERVICE_UNAVAILABLE, "Storage unavailable"))?
@@ -315,7 +314,7 @@ pub(super) async fn upload(
 pub(super) async fn download(
     State(state): State<HttpState>,
     RoutePath((scope, object_id)): RoutePath<(String, String)>,
-    headers: HeaderMap,
+    token: StorageAuthorization<'static>,
 ) -> Result<impl IntoResponse, ApiError> {
     if !valid_id(&object_id) {
         return Err(failure(
@@ -323,14 +322,13 @@ pub(super) async fn download(
             "Invalid attachment object ID",
         ));
     }
-    let token = bearer(&headers)?;
     let object = tokio::task::spawn_blocking(move || {
         let _guard = state
             .store
             .lock
             .lock()
             .map_err(|_| "Storage lock unavailable")?;
-        state.store.authorize(&scope, &token, false)?;
+        state.store.authorize(&scope, token, false)?;
         state.store.read_blob(&scope, &object_id)
     })
     .await

@@ -19,7 +19,7 @@ hmac = "0.12"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 iroh-relay = { version = "=0.98.0", default-features = false, features = ["server"] }
-meta-mesh-core = { git = "https://github.com/bobishh/meta-mesh.git", rev = "9d92a478495b471bf6a8075dcf23e77b412473cc" }
+meta-mesh-core = { git = "https://github.com/bobishh/meta-mesh.git", rev = "aa140c14c617b4e185cd0ed8b2415c77e2c3e6b4" }
 rand = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }

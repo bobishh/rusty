@@ -18,6 +18,7 @@ use crate::telemetry::{Level, Telemetry};
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
+    extract::FromRequestParts,
     extract::{DefaultBodyLimit, Path as RoutePath, Query, State},
     http::{HeaderMap, Request, StatusCode},
     middleware::{Next, from_fn_with_state},
@@ -30,14 +31,17 @@ use base64::{
 };
 use hmac::{Hmac, Mac};
 use meta_mesh_core::{
-    DeviceCertificate, PublicIdentity, SignedEnvelope, WorkspaceGrant, WorkspaceRole,
-    canonicalize_json, public_key_from_seed, public_key_id, sign_json_envelope,
+    AUTOMATION_SERVICE_CREDENTIAL_DOMAIN, AutomationCredentialBinding, AutomationOperationBinding,
+    AutomationServiceCredential, AutomationServiceCredentialPayload, DeviceCertificate,
+    PublicIdentity, SignedEnvelope, WorkspaceGrant, WorkspaceRole, canonicalize_json,
+    public_key_from_seed, public_key_id, sign_json_envelope, verify_automation_service_credential,
     verify_device_certificate_chain, verify_signed_envelope, verify_workspace_grant,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::Write,
@@ -64,6 +68,11 @@ mod identity_catalog_access;
 mod management;
 
 pub const DOMAIN: &str = "RUSTY/2";
+const SERVICE_CREDENTIAL_PREFIX: &str = "ac1.";
+const PRINCIPAL_REVOKED: &str = "Storage principal grant has been revoked";
+const INVALID_AUTOMATION_OPERATION: &str = "Invalid automation operation attestation";
+const SERVICE_CREDENTIAL_LIFETIME_MS: u64 = 5 * 60 * 1000;
+const MAX_SERVICE_CREDENTIAL_BYTES: usize = 4096;
 const MAX_OBJECT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PUBLICATION_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SCOPE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -455,10 +464,11 @@ fn validate_public_board_delivery_policy(
         if !matches!(role, WorkspaceRole::Editor | WorkspaceRole::Automation)
             || !grant_ids.insert(grant_payload.grant_id.as_str())
             || revoked_grants.contains(&grant_payload.grant_id)
-            || grant_payload
-                .automation
-                .as_ref()
-                .is_some_and(|scope| scope.board_id != board_id || scope.expires_at <= now)
+            || grant_payload.automation.as_ref().is_some_and(|scope| {
+                scope.board_id != board_id
+                    || scope.service.is_some()
+                    || scope.is_expired_at(now.into())
+            })
         {
             return Err("Invalid public delivery grant".into());
         }
@@ -530,10 +540,9 @@ fn authorize_public_delivery_writer(
             .revoked_grant_ids
             .iter()
             .any(|id| id == &grant_payload.grant_id)
-        || grant_payload
-            .automation
-            .as_ref()
-            .is_some_and(|scope| scope.board_id != board_id || scope.expires_at <= now)
+        || grant_payload.automation.as_ref().is_some_and(|scope| {
+            scope.board_id != board_id || scope.service.is_some() || scope.is_expired_at(now.into())
+        })
     {
         return Err("Public delivery writer is not authorized".into());
     }
@@ -1270,6 +1279,8 @@ struct ScopePolicy {
     revision: u64,
     #[serde(default = "legacy_writer_version")]
     minimum_writer_version: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    requires_identity_proof: bool,
     read_mac: String,
     write_mac: String,
     revoked: bool,
@@ -2795,7 +2806,7 @@ impl BlindStore {
         path: &str,
         body: &[u8],
         origin: &str,
-    ) -> Result<(), String> {
+    ) -> Result<ScopeIdentityAuthorization, String> {
         let proof: IdentityRequestProof = serde_json::from_value(envelope.payload.clone())
             .map_err(|_| "Invalid Identity request proof")?;
         let service_id = public_key_id(&self.public_key()?)?;
@@ -2819,18 +2830,26 @@ impl BlindStore {
             now_ms()?,
         )?;
         let policy = self.policy(scope)?;
+        if policy.revoked {
+            return Err("Storage access revoked".into());
+        }
+        let service_request = action == "issue" || token.starts_with(SERVICE_CREDENTIAL_PREFIX);
+        if service_request && policy.scope_purpose.as_deref() == Some("person-identity") {
+            return Err("Service credentials require a workspace scope".into());
+        }
         let fixed_owner_person_id = policy
             .owner_person_id
             .as_deref()
             .ok_or("Storage resource owner is unavailable")?;
-        let current_scope_authority = if policy.scope_purpose.as_deref() == Some("workspace") {
-            Some(
-                self.read_scope_authority(scope)?
-                    .ok_or("Workspace scope authority is unavailable")?,
-            )
-        } else {
-            None
-        };
+        let current_scope_authority =
+            if service_request || policy.scope_purpose.as_deref() == Some("workspace") {
+                Some(
+                    self.read_scope_authority(scope)?
+                        .ok_or("Workspace scope authority is unavailable")?,
+                )
+            } else {
+                None
+            };
         let effective_owner_person_id = if let Some(stored) = &current_scope_authority {
             meta_mesh_core::validate_scope_authority_at(&stored.snapshot, now_ms()? as i128)
                 .map_err(|_| "Workspace scope authority is invalid")?
@@ -2840,10 +2859,11 @@ impl BlindStore {
             fixed_owner_person_id.to_owned()
         };
         if effective_owner_person_id == proof.person_id {
-            if proof.grant_id.is_some() || proof.policy_epoch != policy.revision {
+            if service_request || proof.grant_id.is_some() || proof.policy_epoch != policy.revision
+            {
                 return Err("Invalid owner storage request epoch".into());
             }
-            return Ok(());
+            return Ok(ScopeIdentityAuthorization::Legacy);
         }
         let grant_id = proof
             .grant_id
@@ -2853,7 +2873,7 @@ impl BlindStore {
             .read_resource_principal_revocation(scope, grant_id, origin)?
             .is_some()
         {
-            return Err("Storage principal grant has been revoked".into());
+            return Err(PRINCIPAL_REVOKED.into());
         }
         let stored_grant = self.read_resource_principal_grant(scope, &proof.person_id, origin)?;
         let grant = &stored_grant.grant;
@@ -2862,22 +2882,129 @@ impl BlindStore {
         {
             return Err("Storage principal grant is outside accepted scope history".into());
         }
-        if grant.payload.grant_id != grant_id
-            || grant.payload.subject_person_id != proof.person_id
-            || grant.payload.policy_epoch != proof.policy_epoch
-            || grant.payload.subject_public_key != stored.view.identity_public_key
-            || !grant
-                .payload
-                .actions
-                .iter()
-                .any(|candidate| candidate == action)
-            || (action == "read" && grant.payload.read_token_hash != proof.token_hash)
-            || (action == "write"
-                && grant.payload.write_token_hash.as_deref() != Some(proof.token_hash.as_str()))
+        let principal = &grant.payload;
+        if principal.grant_id != grant_id
+            || principal.subject_person_id != proof.person_id
+            || principal.policy_epoch != proof.policy_epoch
+            || principal.subject_public_key != stored.view.identity_public_key
         {
             return Err("Storage principal grant does not authorize request".into());
         }
-        Ok(())
+        let service = principal
+            .workspace_grant
+            .payload
+            .automation
+            .as_ref()
+            .and_then(|scope| scope.service.as_ref());
+        if let Some(service) = service {
+            if !service_request
+                || principal.owner_person_id != effective_owner_person_id
+                || service.issuer_key_id != service_id
+            {
+                return Err("Service principal requires current issuer credentials".into());
+            }
+            if self.identity_is_retired(&principal.owner_person_id)? {
+                return Err("Storage owner Identity root has been retired".into());
+            }
+            if action == "issue" {
+                let operation = if body.is_empty() {
+                    None
+                } else {
+                    let issue: AutomationCredentialIssue =
+                        serde_json::from_slice(body).map_err(|_| INVALID_AUTOMATION_OPERATION)?;
+                    if !issue.operation.is_valid() {
+                        return Err(INVALID_AUTOMATION_OPERATION.into());
+                    }
+                    Some(issue.operation)
+                };
+                let issued_at = proof.issued_at.min(now_ms()?);
+                return Ok(ScopeIdentityAuthorization::Issue(
+                    AutomationServiceCredentialPayload {
+                        kind: "automation-service-credential".into(),
+                        version: 1,
+                        grant_id: principal.grant_id.clone(),
+                        approval_signature: principal.workspace_grant.signature.clone(),
+                        device_id: proof.device_id,
+                        scope_id: scope.into(),
+                        authority_revision: policy.revision,
+                        issued_at,
+                        expires_at: issued_at.saturating_add(SERVICE_CREDENTIAL_LIFETIME_MS),
+                        operation,
+                    },
+                ));
+            }
+            if !principal
+                .actions
+                .iter()
+                .any(|candidate| candidate == action)
+            {
+                return Err("Service principal does not allow action".into());
+            }
+            let credential = parse_service_credential(token)?;
+            let owner = self
+                .read_identity_authority(&principal.owner_person_id)?
+                .ok_or("Storage owner Identity authority is unavailable")?;
+            verify_automation_service_credential(
+                &principal.workspace_grant,
+                &credential,
+                &self.public_key()?,
+                &AutomationCredentialBinding {
+                    workspace_id: &principal.workspace_id,
+                    person_id: &proof.person_id,
+                    device_id: &proof.device_id,
+                    scope_id: scope,
+                    access_epoch: principal.policy_epoch,
+                    authority_revision: policy.revision,
+                },
+                &owner.view.identity(),
+                &owner.view.certificates,
+                now_ms()?,
+            )?;
+            return Ok(ScopeIdentityAuthorization::Automation(
+                VerifiedAutomationStorageAccess {
+                    scope_id: credential.payload.scope_id,
+                    policy_revision: credential.payload.authority_revision,
+                    expires_at: credential.payload.expires_at,
+                    write: action == "write",
+                },
+            ));
+        }
+        if service_request
+            || !principal
+                .actions
+                .iter()
+                .any(|candidate| candidate == action)
+            || (action == "read" && principal.read_token_hash != proof.token_hash)
+            || (action == "write"
+                && principal.write_token_hash.as_deref() != Some(proof.token_hash.as_str()))
+        {
+            return Err("Storage principal grant does not authorize request".into());
+        }
+        Ok(ScopeIdentityAuthorization::Legacy)
+    }
+
+    fn issue_automation_credential(
+        &self,
+        scope: &str,
+        path: &str,
+        proof: &SignedEnvelope<Value>,
+        origin: &str,
+        body: &[u8],
+    ) -> Result<String, String> {
+        let ScopeIdentityAuthorization::Issue(payload) = self
+            .verify_identity_request_proof(proof, scope, "issue", "", "POST", path, body, origin)?
+        else {
+            return Err("Service principal grant is unavailable".into());
+        };
+        let signed = sign_json_envelope(
+            &self.seed,
+            serde_json::to_value(payload).map_err(|_| "Invalid automation credential")?,
+            public_key_id(&self.public_key()?)?,
+            AUTOMATION_SERVICE_CREDENTIAL_DOMAIN,
+        )?;
+        let encoded = URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&signed).map_err(|_| "Invalid automation credential")?);
+        Ok(format!("{SERVICE_CREDENTIAL_PREFIX}{encoded}"))
     }
     fn resource_principal_path(&self, scope: &str, person_id: &str) -> Result<PathBuf, String> {
         if !valid_id(scope) || !valid_id(person_id) {
@@ -3037,7 +3164,7 @@ impl BlindStore {
         if self.identity_is_retired(&payload.owner_person_id)? {
             return Err("Storage owner Identity root has been retired".into());
         }
-        let policy = self.policy(scope)?;
+        let mut policy = self.policy(scope)?;
         if policy.owner_person_id.is_none() {
             return Err("Storage resource owner is unavailable".into());
         }
@@ -3098,6 +3225,11 @@ impl BlindStore {
                         return Err("Storage principal grant epoch conflicts".into());
                     }
                     if previous.grant == request.grant {
+                        self.enforce_service_scope_identity(
+                            scope,
+                            &mut policy,
+                            &payload.workspace_grant,
+                        )?;
                         return Ok(None);
                     }
                 }
@@ -3125,6 +3257,7 @@ impl BlindStore {
                 return Err("Storage principal grant replacement requires prior revocation".into());
             }
         }
+        self.enforce_service_scope_identity(scope, &mut policy, &payload.workspace_grant)?;
         let stored = StoredResourcePrincipalGrant {
             grant: request.grant,
         };
@@ -3134,6 +3267,31 @@ impl BlindStore {
         )?;
         Ok(None)
     }
+    fn enforce_service_scope_identity(
+        &self,
+        scope: &str,
+        policy: &mut ScopePolicy,
+        grant: &WorkspaceGrant,
+    ) -> Result<(), String> {
+        if policy.requires_identity_proof
+            || grant
+                .payload
+                .automation
+                .as_ref()
+                .and_then(|scope| scope.service.as_ref())
+                .is_none()
+        {
+            return Ok(());
+        }
+        // Persist before the first standing grant becomes effective. A lost registration
+        // reply cannot restore bearer-only access, and retrying can confirm the same grant.
+        policy.requires_identity_proof = true;
+        atomic_write(
+            &self.scope_dir(scope)?.join("policy.json"),
+            &serde_json::to_vec(policy).map_err(|_| "Invalid storage policy")?,
+        )
+    }
+
     fn revoke_resource_principal(
         &self,
         scope: &str,
@@ -4135,11 +4293,29 @@ impl BlindStore {
         }
         Ok(policy)
     }
-    fn authorize(&self, scope: &str, token: &str, write: bool) -> Result<ScopePolicy, String> {
+    fn authorize<'a>(
+        &self,
+        scope: &str,
+        access: impl Into<StorageAuthorization<'a>>,
+        write: bool,
+    ) -> Result<ScopePolicy, String> {
         let policy = self.policy(scope)?;
         if policy.revoked {
             return Err("Storage access revoked".into());
         }
+        let token = match access.into() {
+            StorageAuthorization::Automation(access) => {
+                if access.scope_id != scope
+                    || access.policy_revision != policy.revision
+                    || access.expires_at <= now_ms()?
+                    || write && !access.write
+                {
+                    return Err("Invalid or expired automation service credential".into());
+                }
+                return Ok(policy);
+            }
+            StorageAuthorization::Legacy(token) => token,
+        };
         let expected = URL_SAFE_NO_PAD
             .decode(if write {
                 &policy.write_mac
@@ -4172,9 +4348,13 @@ impl BlindStore {
             .ok_or("Storage policy revision exhausted")?;
         let policy = ScopePolicy {
             revision: next,
-            minimum_writer_version: existing_policy.map_or_else(legacy_writer_version, |policy| {
-                policy.minimum_writer_version
-            }),
+            minimum_writer_version: existing_policy
+                .as_ref()
+                .map_or_else(legacy_writer_version, |policy| {
+                    policy.minimum_writer_version
+                }),
+            requires_identity_proof: existing_policy
+                .is_some_and(|policy| policy.requires_identity_proof),
             read_mac: self.token_mac(scope, &approval.read_token)?,
             write_mac: self.token_mac(scope, &approval.write_token)?,
             revoked: approval.revoked,
@@ -4389,6 +4569,7 @@ impl BlindStore {
             ScopePolicy {
                 revision: 0,
                 minimum_writer_version: legacy_writer_version(),
+                requires_identity_proof: false,
                 read_mac: String::new(),
                 write_mac: String::new(),
                 revoked: false,
@@ -4497,6 +4678,7 @@ impl BlindStore {
                     .minimum_writer_version
                     .unwrap_or(current.minimum_writer_version),
             ),
+            requires_identity_proof: current.requires_identity_proof,
             read_mac: self.token_mac(scope, &request.read_token)?,
             write_mac: self.token_mac(scope, &request.write_token)?,
             revoked: request.revoked,
@@ -4645,10 +4827,10 @@ impl BlindStore {
     ) -> Result<SignedEnvelope<Value>, String> {
         self.save_for_writer_at_sequence(scope, token, object, request_id, writer_version, 0)
     }
-    fn save_for_writer_at_sequence(
+    fn save_for_writer_at_sequence<'a>(
         &self,
         scope: &str,
-        token: &str,
+        token: impl Into<StorageAuthorization<'a>>,
         object: BlindObject,
         request_id: &str,
         writer_version: u8,
@@ -4805,12 +4987,92 @@ struct HttpState {
     origin: String,
     relay_origin: Option<String>,
 }
-fn bearer(headers: &HeaderMap) -> Result<String, ApiError> {
+#[derive(Clone)]
+struct VerifiedAutomationStorageAccess {
+    scope_id: String,
+    policy_revision: u64,
+    expires_at: u64,
+    write: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AutomationCredentialIssue {
+    operation: AutomationOperationBinding,
+}
+
+enum ScopeIdentityAuthorization {
+    Legacy,
+    Automation(VerifiedAutomationStorageAccess),
+    Issue(AutomationServiceCredentialPayload),
+}
+
+enum StorageAuthorization<'a> {
+    Legacy(Cow<'a, str>),
+    Automation(VerifiedAutomationStorageAccess),
+}
+
+impl<'a> From<&'a str> for StorageAuthorization<'a> {
+    fn from(token: &'a str) -> Self {
+        Self::Legacy(Cow::Borrowed(token))
+    }
+}
+
+impl<'a> From<&'a String> for StorageAuthorization<'a> {
+    fn from(token: &'a String) -> Self {
+        token.as_str().into()
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for StorageAuthorization<'static> {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let token = bearer_token(&parts.headers)
+            .ok_or_else(|| failure(StatusCode::UNAUTHORIZED, "Storage authentication required"))?;
+        if token.starts_with(SERVICE_CREDENTIAL_PREFIX) {
+            let access = parts
+                .extensions
+                .get::<VerifiedAutomationStorageAccess>()
+                .ok_or_else(|| {
+                    failure(
+                        StatusCode::PRECONDITION_REQUIRED,
+                        "Verified automation access required",
+                    )
+                })?;
+            return Ok(Self::Automation(access.clone()));
+        }
+        Ok(Self::Legacy(Cow::Owned(token.to_owned())))
+    }
+}
+
+fn parse_service_credential(token: &str) -> Result<AutomationServiceCredential, String> {
+    let raw = token
+        .strip_prefix(SERVICE_CREDENTIAL_PREFIX)
+        .filter(|value| value.len() <= MAX_SERVICE_CREDENTIAL_BYTES)
+        .and_then(|value| URL_SAFE_NO_PAD.decode(value).ok())
+        .ok_or("Invalid automation service credential")?;
+    serde_json::from_slice(&raw).map_err(|_| "Invalid automation service credential".into())
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     headers
         .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .filter(|v| !v.is_empty() && v.len() <= 256)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|token| {
+            !token.is_empty()
+                && (token.len() <= 256
+                    || (token.starts_with(SERVICE_CREDENTIAL_PREFIX)
+                        && token.len() <= MAX_SERVICE_CREDENTIAL_BYTES))
+        })
+}
+
+fn bearer(headers: &HeaderMap) -> Result<String, ApiError> {
+    bearer_token(headers)
         .map(str::to_owned)
         .ok_or_else(|| failure(StatusCode::UNAUTHORIZED, "Storage authentication required"))
 }
@@ -4937,6 +5199,8 @@ pub fn router_with_relay(
             "/v2/scopes/{scope}/principals/{grant_id}/revocation",
             put(storage_principal_revocation).layer(DefaultBodyLimit::max(64 * 1024)),
         )
+        .route("/v2/scopes/{scope}/credentials",
+            axum::routing::post(automation_credential).layer(DefaultBodyLimit::max(1024)))
         .route("/v2/scopes/{scope}/objects", get(inventory))
         .route(
             "/v2/scopes/{scope}/objects/{object_id}",
@@ -5022,25 +5286,50 @@ async fn identity_request_gate(
         return next.run(request).await;
     }
     let scope = segments[3];
-    if !valid_id(scope) || segments[4] == "principals" {
+    if !valid_id(scope) {
+        return failure(StatusCode::BAD_REQUEST, "Invalid storage scope").into_response();
+    }
+    if segments[4] == "principals" {
         return next.run(request).await;
     }
-    if matches!(segments.get(4), Some(&"purpose") | Some(&"authority")) {
+    if matches!(
+        segments.get(4),
+        Some(&"purpose") | Some(&"authority") | Some(&"credentials")
+    ) {
         return next.run(request).await;
     }
+    let is_service_request = bearer_token(request.headers())
+        .is_some_and(|token| token.starts_with(SERVICE_CREDENTIAL_PREFIX));
     if request.headers().get("x-rusty-identity-proof").is_none() {
-        if !state
-            .store
-            .identity_authority_enforced
-            .load(Ordering::SeqCst)
+        if is_service_request
+            || state
+                .store
+                .identity_authority_enforced
+                .load(Ordering::SeqCst)
         {
+            return signed_scope_request_required();
+        }
+        if bearer_token(request.headers()).is_none() {
             return next.run(request).await;
         }
-        return failure(
-            StatusCode::PRECONDITION_REQUIRED,
-            "Signed Identity request proof required",
-        )
-        .into_response();
+        let _scope_guard = match state.store.resource_scope_gate(scope).and_then(|gate| {
+            gate.try_read_owned()
+                .map_err(|_| "Resource scope lock unavailable".into())
+        }) {
+            Ok(guard) => guard,
+            Err(_) => {
+                return failure(StatusCode::CONFLICT, "Resource scope lock unavailable")
+                    .into_response();
+            }
+        };
+        if state
+            .store
+            .policy(scope)
+            .is_ok_and(|policy| policy.requires_identity_proof)
+        {
+            return signed_scope_request_required();
+        }
+        return next.run(request).await;
     }
     let method = request.method().as_str().to_owned();
     let action = match (method.as_str(), path_only.as_str()) {
@@ -5053,75 +5342,25 @@ async fn identity_request_gate(
                 .into_response();
         }
     };
-    let token = match request
-        .headers()
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .filter(|value| !value.is_empty() && value.len() <= 256)
-    {
-        Some(token) => token.to_owned(),
-        None => {
-            return failure(StatusCode::UNAUTHORIZED, "Storage authentication required")
-                .into_response();
-        }
+    let token = match bearer(request.headers()) {
+        Ok(token) => token,
+        Err(error) => return error.into_response(),
     };
-    let proof_bytes = match request
-        .headers()
-        .get("x-rusty-identity-proof")
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| value.len() <= 48 * 1024)
-        .and_then(|value| URL_SAFE_NO_PAD.decode(value).ok())
-    {
-        Some(proof) => proof,
-        None => {
-            return failure(
-                StatusCode::PRECONDITION_REQUIRED,
-                "Signed Identity request proof required",
-            )
-            .into_response();
-        }
-    };
-    let proof: SignedEnvelope<Value> = match serde_json::from_slice(&proof_bytes) {
+    let proof = match identity_proof(request.headers()) {
         Ok(proof) => proof,
-        Err(_) => {
-            return failure(StatusCode::BAD_REQUEST, "Invalid Identity request proof")
-                .into_response();
-        }
+        Err(error) => return error.into_response(),
     };
-    let person_id = match proof.payload.get("personId").and_then(Value::as_str) {
-        Some(person_id) if valid_id(person_id) => person_id.to_owned(),
-        _ => {
-            return failure(StatusCode::BAD_REQUEST, "Invalid Identity request proof")
-                .into_response();
-        }
-    };
-    let authority_gate = match state.store.identity_authority_gate(&person_id) {
-        Ok(gate) => gate,
-        Err(_) => {
-            return failure(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Identity authority unavailable",
-            )
-            .into_response();
-        }
-    };
-    let _authority_guard = authority_gate.read_owned().await;
-    let scope_gate = match state.store.resource_scope_gate(scope) {
-        Ok(gate) => gate,
-        Err(_) => {
-            return failure(StatusCode::SERVICE_UNAVAILABLE, "Storage scope unavailable")
-                .into_response();
-        }
-    };
-    let _scope_guard = scope_gate.read_owned().await;
-    let (parts, request_body) = request.into_parts();
+    let (mut parts, request_body) = request.into_parts();
     let body = match to_bytes(request_body, (MAX_OBJECT_BYTES * 2) as usize).await {
         Ok(body) => body,
         Err(_) => {
             return failure(StatusCode::BAD_REQUEST, "Storage request body unavailable")
                 .into_response();
         }
+    };
+    let _guards = match lock_identity_scope(&state.store, &proof, scope).await {
+        Ok(guards) => guards,
+        Err(error) => return error.into_response(),
     };
     let verified = state.store.verify_identity_request_proof(
         &proof,
@@ -5133,20 +5372,132 @@ async fn identity_request_gate(
         &body,
         &state.origin,
     );
-    if let Err(message) = verified {
-        let status = if message.contains("not registered") {
-            StatusCode::PRECONDITION_REQUIRED
-        } else if message.contains("head") || message.contains("digest") {
-            StatusCode::CONFLICT
-        } else if message.contains("signature") || message.contains("revoked") {
-            StatusCode::FORBIDDEN
-        } else {
-            StatusCode::FORBIDDEN
-        };
-        return failure(status, &message).into_response();
+    match verified {
+        Ok(ScopeIdentityAuthorization::Legacy) => {}
+        Ok(ScopeIdentityAuthorization::Automation(access)) => {
+            parts.extensions.insert(access);
+        }
+        Ok(ScopeIdentityAuthorization::Issue(_)) => {
+            return failure(StatusCode::FORBIDDEN, "Invalid storage request").into_response();
+        }
+        Err(message) => return identity_request_error(&message).into_response(),
     }
     next.run(Request::from_parts(parts, Body::from(body))).await
 }
+fn identity_request_error(message: &str) -> ApiError {
+    let status = if message.contains("not registered") {
+        StatusCode::PRECONDITION_REQUIRED
+    } else if message.contains("head") || message.contains("digest") {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::FORBIDDEN
+    };
+    failure(status, message)
+}
+
+fn identity_proof(headers: &HeaderMap) -> Result<SignedEnvelope<Value>, ApiError> {
+    let raw = headers
+        .get("x-rusty-identity-proof")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| value.len() <= 48 * 1024)
+        .and_then(|value| URL_SAFE_NO_PAD.decode(value).ok())
+        .ok_or_else(|| {
+            failure(
+                StatusCode::PRECONDITION_REQUIRED,
+                "Signed Identity request proof required",
+            )
+        })?;
+    serde_json::from_slice(&raw)
+        .map_err(|_| failure(StatusCode::BAD_REQUEST, "Invalid Identity request proof"))
+}
+
+fn signed_scope_request_required() -> Response {
+    failure(
+        StatusCode::PRECONDITION_REQUIRED,
+        "Signed Identity request proof required",
+    )
+    .into_response()
+}
+
+async fn lock_identity_scope(
+    store: &BlindStore,
+    proof: &SignedEnvelope<Value>,
+    scope: &str,
+) -> Result<
+    (
+        tokio::sync::OwnedRwLockReadGuard<()>,
+        tokio::sync::OwnedRwLockReadGuard<()>,
+    ),
+    ApiError,
+> {
+    let person_id = proof
+        .payload
+        .get("personId")
+        .and_then(Value::as_str)
+        .filter(|person_id| valid_id(person_id))
+        .ok_or_else(|| failure(StatusCode::BAD_REQUEST, "Invalid Identity request proof"))?;
+    let authority_gate = store.identity_authority_gate(person_id).map_err(|_| {
+        failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Identity authority unavailable",
+        )
+    })?;
+    let authority_guard = authority_gate.read_owned().await;
+    let scope_gate = store
+        .resource_scope_gate(scope)
+        .map_err(|_| failure(StatusCode::SERVICE_UNAVAILABLE, "Storage scope unavailable"))?;
+    Ok((authority_guard, scope_gate.read_owned().await))
+}
+
+async fn automation_credential(
+    State(state): State<HttpState>,
+    RoutePath(scope): RoutePath<String>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    if !valid_id(&scope) || uri.query().is_some() {
+        return Err(failure(
+            StatusCode::BAD_REQUEST,
+            "Invalid automation credential request",
+        ));
+    }
+    let proof = identity_proof(&headers)?;
+    let _guards = lock_identity_scope(&state.store, &proof, &scope).await?;
+    match state
+        .store
+        .issue_automation_credential(&scope, uri.path(), &proof, &state.origin, &body)
+    {
+        Ok(credential) => Ok(Json(json!({ "credential": credential }))),
+        Err(message) if message == PRINCIPAL_REVOKED => {
+            let receipt = proof
+                .payload
+                .get("grantId")
+                .and_then(Value::as_str)
+                .and_then(|grant_id| {
+                    state
+                        .store
+                        .read_resource_principal_revocation(&scope, grant_id, &state.origin)
+                        .ok()
+                        .flatten()
+                })
+                .filter(|stored| {
+                    stored.receipt.payload["subjectPersonId"] == proof.payload["personId"]
+                        && stored.receipt.payload["policyEpoch"] == proof.payload["policyEpoch"]
+                })
+                .map(|stored| stored.receipt);
+            Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "message": message, "revocation": receipt })),
+            ))
+        }
+        Err(message) if message == INVALID_AUTOMATION_OPERATION => {
+            Err(failure(StatusCode::BAD_REQUEST, &message))
+        }
+        Err(message) => Err(identity_request_error(&message)),
+    }
+}
+
 async fn observe_request(
     State(telemetry): State<Telemetry>,
     request: axum::extract::Request,
@@ -5269,7 +5620,7 @@ async fn discovery(State(state): State<HttpState>) -> Result<Json<Value>, ApiErr
             "readers": {"scopePolicy": 2, "managementPolicy": 2, "archiveStorage": 1, "publicBoardPublication": 1},
         "service": {"serviceId": service_id, "publicKey": public_key},
         "identityAuthorityEnforcement": state.store.identity_authority_enforcement(),
-        "capabilities": {"modes": ["blind"], "encryptedObjectReplication": true, "applicationWrites": false, "classification": false, "publicBoardPublication":{"version":1,"presentationVersion":1,"fieldConfigurationVersion":1,"deliveryVersion":1},"snapshotCheckpoints":{"version":1,"observedSequence":true},"scopeManagement":{"version":1},"personManagement":{"version":1},"scopeEnrollmentRetry":{"version":1},"deviceAccessRestoration":{"version":1},"identityCatalogAccess":{"version":1,"maximumEntries":8,"maximumResponseBytes":393216,"maximumCiphertextBytes":49152},"encryptedBlobs":{"version":1,"maximumCiphertextBytes":1048592},"blobCoverage":{"version":1,"maximumObjects":33},"encryptedArchives":{"version":1,"maximumCiphertextBytes":262160},"archiveCoverageBatches":{"version":1,"maximumObjects":64},"archiveCoverageAggregates":{"version":1,"maximumChildren":8,"maximumHeight":31},"writerPolicy":{"version":1,"maximumWriterVersion":2}}});
+        "capabilities": {"modes": ["blind"], "encryptedObjectReplication": true, "applicationWrites": false, "classification": false, "publicBoardPublication":{"version":1,"presentationVersion":1,"fieldConfigurationVersion":1,"deliveryVersion":1},"snapshotCheckpoints":{"version":1,"observedSequence":true},"scopeManagement":{"version":1},"personManagement":{"version":1},"scopeEnrollmentRetry":{"version":1},"deviceAccessRestoration":{"version":1},"identityCatalogAccess":{"version":1,"maximumEntries":8,"maximumResponseBytes":393216,"maximumCiphertextBytes":49152},"encryptedBlobs":{"version":1,"maximumCiphertextBytes":1048592},"blobCoverage":{"version":1,"maximumObjects":33},"encryptedArchives":{"version":1,"maximumCiphertextBytes":262160},"archiveCoverageBatches":{"version":1,"maximumObjects":64},"archiveCoverageAggregates":{"version":1,"maximumChildren":8,"maximumHeight":31},"writerPolicy":{"version":1,"maximumWriterVersion":2},"automationCredentials":{"version":1,"maximumLifetimeMs":SERVICE_CREDENTIAL_LIFETIME_MS,"scopeIdentityProof":true}}});
     if let Some(url) = state.relay_origin {
         descriptor["capabilities"]["irohRelay"] = json!({ "version": 1, "url": url });
     }
@@ -6114,6 +6465,8 @@ async fn storage_principal_revocation(
     .map_err(|message| {
         let status = if message.contains("not registered") {
             StatusCode::PRECONDITION_REQUIRED
+        } else if message.ends_with("lock unavailable") {
+            StatusCode::CONFLICT
         } else if message.contains("stale")
             || message.contains("conflict")
             || message.contains("changed")
@@ -6136,10 +6489,10 @@ async fn upload(
     State(state): State<HttpState>,
     RoutePath((scope, object_id)): RoutePath<(String, String)>,
     headers: HeaderMap,
+    token: StorageAuthorization<'static>,
     Query(query): Query<WriterQuery>,
     Json(object): Json<BlindObject>,
 ) -> Result<Json<SignedEnvelope<Value>>, ApiError> {
-    let token = bearer(&headers)?;
     let request_id = headers
         .get("x-rusty-request-id")
         .and_then(|v| v.to_str().ok())
@@ -6170,7 +6523,7 @@ async fn upload(
     let receipt = tokio::task::spawn_blocking(move || {
         state.store.save_for_writer_at_sequence(
             &scope,
-            &token,
+            token,
             object,
             &request_id,
             writer_version,
@@ -6211,13 +6564,12 @@ struct InventoryQuery {
 async fn inventory(
     State(state): State<HttpState>,
     RoutePath(scope): RoutePath<String>,
-    headers: HeaderMap,
+    token: StorageAuthorization<'static>,
     Query(query): Query<InventoryQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let token = bearer(&headers)?;
     let result = tokio::task::spawn_blocking(move || {
         let _guard = state.store.lock.lock().map_err(|_| "Storage lock unavailable")?;
-        state.store.authorize(&scope, &token, false)?;
+        state.store.authorize(&scope, token, false)?;
         let objects = state.store.objects(&scope)?;
         let page = objects.iter().filter(|o| o.sequence > query.after).take(128).map(|o| json!({"objectId": o.object_id, "sequence": o.sequence})).collect::<Vec<_>>();
         let cursor = page.last().and_then(|o| o["sequence"].as_u64()).unwrap_or(query.after);
@@ -6231,19 +6583,18 @@ async fn inventory(
 async fn download(
     State(state): State<HttpState>,
     RoutePath((scope, object_id)): RoutePath<(String, String)>,
-    headers: HeaderMap,
+    token: StorageAuthorization<'static>,
 ) -> Result<Json<BlindObject>, ApiError> {
     if !valid_id(&object_id) {
         return Err(failure(StatusCode::BAD_REQUEST, "Invalid object ID"));
     }
-    let token = bearer(&headers)?;
     let object = tokio::task::spawn_blocking(move || {
         let _guard = state
             .store
             .lock
             .lock()
             .map_err(|_| "Storage lock unavailable")?;
-        state.store.authorize(&scope, &token, false)?;
+        state.store.authorize(&scope, token, false)?;
         let path = state
             .store
             .scope_dir(&scope)?
@@ -6271,6 +6622,9 @@ async fn download(
     Ok(Json(object))
 }
 
+#[cfg(test)]
+#[path = "automation_access_tests.rs"]
+mod automation_access_tests;
 #[cfg(test)]
 #[path = "catalog_access_tests.rs"]
 mod catalog_access_tests;

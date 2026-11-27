@@ -1121,12 +1121,29 @@ impl ResourcePrincipalGrant {
     ) -> Result<(), String> {
         let workspace_grant = &self.workspace_grant;
         let scope_authority = validate_scope_authority_at(&self.scope_authority, now as i128)?;
+        let service = workspace_grant
+            .payload
+            .automation
+            .as_ref()
+            .and_then(|scope| scope.service.as_ref());
         let expected_actions: &[&str] = match workspace_grant.payload.role {
             WorkspaceRole::Owner | WorkspaceRole::Editor => &["read", "write"],
             WorkspaceRole::Visitor => &["read"],
+            WorkspaceRole::Automation if service.is_some() => &["read", "write"],
             WorkspaceRole::Automation => {
                 return Err("Automation grant cannot access Rusty storage".into());
             }
+        };
+        let token_binding_valid = if service.is_some() {
+            self.read_token_hash == URL_SAFE_NO_PAD.encode(Sha256::digest(b""))
+                && self.write_token_hash.is_none()
+        } else {
+            valid_digest(&self.read_token_hash)
+                && match (&self.write_token_hash, expected_actions.contains(&"write")) {
+                    (Some(hash), true) => valid_digest(hash),
+                    (None, false) => true,
+                    _ => false,
+                }
         };
         if self.kind != "rusty-resource-principal-grant"
             || self.version != 1
@@ -1146,12 +1163,7 @@ impl ResourcePrincipalGrant {
             || self.subject_person_id != workspace_grant.payload.person_id
             || self.policy_epoch != workspace_grant.payload.effective_access_epoch()
             || self.actions.iter().map(String::as_str).collect::<Vec<_>>() != expected_actions
-            || !valid_digest(&self.read_token_hash)
-            || match (&self.write_token_hash, expected_actions.contains(&"write")) {
-                (Some(hash), true) => !valid_digest(hash),
-                (None, false) => false,
-                _ => true,
-            }
+            || !token_binding_valid
             || public_key_id(&self.subject_public_key)? != self.subject_person_id
         {
             return Err("Invalid Rusty resource principal grant".into());
@@ -1160,14 +1172,27 @@ impl ResourcePrincipalGrant {
             return Err("Resource grant issuer is not an active Identity device".into());
         }
         let owner_identity = owner.view.identity();
-        verify_workspace_grant_from_scope_history(
-            workspace_grant,
-            &self.workspace_id,
-            &self.subject_person_id,
-            &self.scope_authority,
-            owner,
-            now,
-        )?;
+        if service.is_some() {
+            let approval = meta_mesh_core::verify_automation_service_approval(
+                workspace_grant,
+                &self.workspace_id,
+                &self.subject_person_id,
+                &owner_identity,
+                &owner.view.certificates,
+            )?;
+            if approval.issuer_key_id != service_id {
+                return Err("Service approval is pinned to another Rusty issuer".into());
+            }
+        } else {
+            verify_workspace_grant_from_scope_history(
+                workspace_grant,
+                &self.workspace_id,
+                &self.subject_person_id,
+                &self.scope_authority,
+                owner,
+                now,
+            )?;
+        }
         let chain = certificate_chain(
             &owner_identity,
             &envelope.signer_key_id,

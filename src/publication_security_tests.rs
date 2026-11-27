@@ -922,7 +922,8 @@ fn given_revoked_or_out_of_scope_grant_when_validating_delivery_policy_then_reje
                 rejected: "rejected".into(),
             },
             field_ids: vec!["field".into()],
-            expires_at: 1_900_000_000_000,
+            expires_at: Some(1_900_000_000_000),
+            service: None,
         }),
     };
     let grant = sign_json_envelope(
@@ -1295,7 +1296,8 @@ impl DeliveryWriter {
                     rejected: "rejected".into(),
                 },
                 field_ids: vec!["source".into()],
-                expires_at: 1_900_000_000_000,
+                expires_at: Some(1_900_000_000_000),
+                service: None,
             }),
         };
         let grant: WorkspaceGrant = serde_json::from_value(

@@ -197,7 +197,7 @@ fn branch(root: &str, children: Vec<Summary>) -> Result<Summary, String> {
 pub(crate) async fn aggregate(
     State(state): State<HttpState>,
     RoutePath(scope): RoutePath<String>,
-    headers: HeaderMap,
+    token: StorageAuthorization<'static>,
     Json(request): Json<AggregateRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     if request.version != 1
@@ -209,10 +209,9 @@ pub(crate) async fn aggregate(
     {
         return Err(failure(StatusCode::BAD_REQUEST, &invalid()));
     }
-    let token = bearer(&headers)?;
     let receipt = tokio::task::spawn_blocking(move || {
         let _guard = state.store.lock.lock().map_err(|_| storage_failure("Storage lock unavailable".into()))?;
-        let policy = state.store.authorize(&scope, &token, false).map_err(storage_failure)?;
+        let policy = state.store.authorize(&scope, token, false).map_err(storage_failure)?;
         let pin = state.store.public_key().map_err(storage_failure)?;
         let root = &request.archive_root_id;
         let children = request.children.into_iter().map(|child| child_summary(child, root, &pin, &scope, policy.revision))

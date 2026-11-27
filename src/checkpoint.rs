@@ -155,10 +155,10 @@ impl BlindStore {
         Ok((bytes, count))
     }
 
-    pub(super) fn checkpoint(
+    pub(super) fn checkpoint<'a>(
         &self,
         scope: &str,
-        token: &str,
+        token: impl Into<StorageAuthorization<'a>>,
         request: Request,
         trusted: &ResourceOwner,
         origin: &str,
@@ -387,10 +387,9 @@ impl BlindStore {
 pub(super) async fn checkpoint(
     State(state): State<HttpState>,
     RoutePath(scope): RoutePath<String>,
-    headers: HeaderMap,
+    token: StorageAuthorization<'static>,
     body: Result<Json<Request>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<SignedEnvelope<Value>>, ApiError> {
-    let token = bearer(&headers)?;
     let request = body
         .map_err(|_| failure(StatusCode::BAD_REQUEST, "Invalid checkpoint request"))?
         .0;
@@ -411,7 +410,7 @@ pub(super) async fn checkpoint(
     let result = tokio::task::spawn_blocking(move || {
         state
             .store
-            .checkpoint(&scope, &token, request, &trusted, &state.origin)
+            .checkpoint(&scope, token, request, &trusted, &state.origin)
     })
     .await
     .map_err(|_| {

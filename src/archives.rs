@@ -121,10 +121,10 @@ impl BlindStore {
         }
         Ok(object)
     }
-    pub(super) fn save_archive_for_writer(
+    pub(super) fn save_archive_for_writer<'a>(
         &self,
         scope: &str,
-        token: &str,
+        token: impl Into<StorageAuthorization<'a>>,
         object: BlindObject,
         request_id: &str,
         writer_version: u8,
@@ -186,10 +186,10 @@ impl BlindStore {
             DOMAIN,
         )
     }
-    pub(super) fn archive_coverage(
+    pub(super) fn archive_coverage<'a>(
         &self,
         scope: &str,
-        token: &str,
+        token: impl Into<StorageAuthorization<'a>>,
         request: CoverageRequest,
     ) -> Result<SignedEnvelope<Value>, String> {
         request.validate()?;
@@ -243,6 +243,7 @@ pub(super) async fn upload(
     State(state): State<HttpState>,
     RoutePath((scope, id)): RoutePath<(String, String)>,
     headers: HeaderMap,
+    token: StorageAuthorization<'static>,
     Query(query): Query<WriterQuery>,
     Json(object): Json<BlindObject>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -258,7 +259,6 @@ pub(super) async fn upload(
             "Archive ciphertext object hash mismatch",
         ));
     }
-    let token = bearer(&headers)?;
     let request = headers
         .get("x-rusty-request-id")
         .and_then(|v| v.to_str().ok())
@@ -273,7 +273,7 @@ pub(super) async fn upload(
     let receipt = tokio::task::spawn_blocking(move || {
         state
             .store
-            .save_archive_for_writer(&scope, &token, object, &request, query.writer_version)
+            .save_archive_for_writer(&scope, token, object, &request, query.writer_version)
     })
     .await
     .map_err(|_| {
@@ -291,7 +291,7 @@ pub(super) async fn upload(
 pub(super) async fn download(
     State(state): State<HttpState>,
     RoutePath((scope, id)): RoutePath<(String, String)>,
-    headers: HeaderMap,
+    token: StorageAuthorization<'static>,
 ) -> Result<impl IntoResponse, ApiError> {
     if !canonical_id(&id) {
         return Err(failure(
@@ -299,14 +299,13 @@ pub(super) async fn download(
             "Invalid archive object ID",
         ));
     }
-    let token = bearer(&headers)?;
     let object = tokio::task::spawn_blocking(move || {
         let _guard = state
             .store
             .lock
             .lock()
             .map_err(|_| "Storage lock unavailable")?;
-        state.store.authorize(&scope, &token, false)?;
+        state.store.authorize(&scope, token, false)?;
         state.store.read_archive(&scope, &id)
     })
     .await
@@ -325,15 +324,14 @@ pub(super) async fn download(
 pub(super) async fn coverage(
     State(state): State<HttpState>,
     RoutePath(scope): RoutePath<String>,
-    headers: HeaderMap,
+    token: StorageAuthorization<'static>,
     Json(request): Json<CoverageRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     request
         .validate()
         .map_err(|e| failure(StatusCode::BAD_REQUEST, &e))?;
-    let token = bearer(&headers)?;
     let receipt =
-        tokio::task::spawn_blocking(move || state.store.archive_coverage(&scope, &token, request))
+        tokio::task::spawn_blocking(move || state.store.archive_coverage(&scope, token, request))
             .await
             .map_err(|_| {
                 failure(
