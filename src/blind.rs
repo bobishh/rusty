@@ -3198,12 +3198,17 @@ impl BlindStore {
             return Err("Storage principal grant ID mismatch".into());
         }
         let path = self.resource_principal_path(scope, &payload.subject_person_id)?;
+        let mut superseded_grant_ids = Vec::new();
         if path.exists() {
             let previous: StoredResourcePrincipalGrant = serde_json::from_slice(
                 &fs::read(&path).map_err(|_| "Storage principal grant unavailable")?,
             )
             .map_err(|_| "Invalid stored storage principal grant")?;
             let previous_payload = &previous.grant.payload;
+            superseded_grant_ids = previous.superseded_grant_ids;
+            if superseded_grant_ids.iter().any(|id| id == grant_id) {
+                return Err("Storage principal grant ID has been superseded".into());
+            }
             if previous_payload.workspace_id != payload.workspace_id
                 || previous_payload.subject_person_id != payload.subject_person_id
                 || previous_payload.subject_public_key != payload.subject_public_key
@@ -3230,6 +3235,13 @@ impl BlindStore {
                         return Ok(None);
                     }
                 }
+            } else if payload.migrates_standing_automation(previous_payload)
+                && scope_snapshot_contains(
+                    &payload.scope_authority,
+                    &previous_payload.scope_authority,
+                )
+            {
+                superseded_grant_ids.push(previous_payload.grant_id.clone());
             } else if self
                 .read_resource_principal_revocation(scope, &previous_payload.grant_id, origin)?
                 .is_none()
@@ -3257,6 +3269,7 @@ impl BlindStore {
         self.enforce_service_scope_identity(scope, &mut policy, &payload.workspace_grant)?;
         let stored = StoredResourcePrincipalGrant {
             grant: request.grant,
+            superseded_grant_ids,
         };
         atomic_write(
             &path,

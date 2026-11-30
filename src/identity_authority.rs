@@ -328,6 +328,8 @@ pub(super) struct ResourcePrincipalGrantRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct StoredResourcePrincipalGrant {
     pub grant: SignedEnvelope<ResourcePrincipalGrant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded_grant_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1108,6 +1110,32 @@ impl IdentityRequestProof {
 }
 
 impl ResourcePrincipalGrant {
+    pub fn migrates_standing_automation(&self, previous: &Self) -> bool {
+        let Some(old) = &previous.workspace_grant.payload.automation else {
+            return false;
+        };
+        let Some(new) = &self.workspace_grant.payload.automation else {
+            return false;
+        };
+        let (Some(service), Some(membership)) = (&old.service, &new.membership) else {
+            return false;
+        };
+        self.owner_person_id == previous.owner_person_id
+            && self.policy_epoch == previous.policy_epoch
+            && self.uses_scoped_credentials()
+            && self.actions == previous.actions
+            && service.definition_id == membership.definition_id
+            && service.issuer_key_id == self.service_id
+            && old.version == new.version
+            && old.board_id == new.board_id
+            && old.columns == new.columns
+            && old.field_ids.len() == new.field_ids.len()
+            && old
+                .field_ids
+                .iter()
+                .all(|field| new.field_ids.contains(field))
+    }
+
     pub fn uses_scoped_credentials(&self) -> bool {
         self.workspace_grant
             .payload
