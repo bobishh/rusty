@@ -2896,10 +2896,10 @@ impl BlindStore {
             .automation
             .as_ref()
             .and_then(|scope| scope.service.as_ref());
-        if let Some(service) = service {
+        if principal.uses_scoped_credentials() {
             if !service_request
                 || principal.owner_person_id != effective_owner_person_id
-                || service.issuer_key_id != service_id
+                || service.is_some_and(|binding| binding.issuer_key_id != service_id)
             {
                 return Err("Service principal requires current issuer credentials".into());
             }
@@ -2910,6 +2910,9 @@ impl BlindStore {
                 let operation = if body.is_empty() {
                     None
                 } else {
+                    if service.is_none() {
+                        return Err(INVALID_AUTOMATION_OPERATION.into());
+                    }
                     let issue: AutomationCredentialIssue =
                         serde_json::from_slice(body).map_err(|_| INVALID_AUTOMATION_OPERATION)?;
                     if !issue.operation.is_valid() {
@@ -3278,8 +3281,7 @@ impl BlindStore {
                 .payload
                 .automation
                 .as_ref()
-                .and_then(|scope| scope.service.as_ref())
-                .is_none()
+                .is_none_or(|scope| scope.service.is_none() && scope.membership.is_none())
         {
             return Ok(());
         }
@@ -5620,7 +5622,7 @@ async fn discovery(State(state): State<HttpState>) -> Result<Json<Value>, ApiErr
             "readers": {"scopePolicy": 2, "managementPolicy": 2, "archiveStorage": 1, "publicBoardPublication": 1},
         "service": {"serviceId": service_id, "publicKey": public_key},
         "identityAuthorityEnforcement": state.store.identity_authority_enforcement(),
-        "capabilities": {"modes": ["blind"], "encryptedObjectReplication": true, "applicationWrites": false, "classification": false, "publicBoardPublication":{"version":1,"presentationVersion":1,"fieldConfigurationVersion":1,"deliveryVersion":1},"snapshotCheckpoints":{"version":1,"observedSequence":true},"scopeManagement":{"version":1},"personManagement":{"version":1},"scopeEnrollmentRetry":{"version":1},"deviceAccessRestoration":{"version":1},"identityCatalogAccess":{"version":1,"maximumEntries":8,"maximumResponseBytes":393216,"maximumCiphertextBytes":49152},"encryptedBlobs":{"version":1,"maximumCiphertextBytes":1048592},"blobCoverage":{"version":1,"maximumObjects":33},"encryptedArchives":{"version":1,"maximumCiphertextBytes":262160},"archiveCoverageBatches":{"version":1,"maximumObjects":64},"archiveCoverageAggregates":{"version":1,"maximumChildren":8,"maximumHeight":31},"writerPolicy":{"version":1,"maximumWriterVersion":2},"automationCredentials":{"version":1,"maximumLifetimeMs":SERVICE_CREDENTIAL_LIFETIME_MS,"scopeIdentityProof":true}}});
+        "capabilities": {"modes": ["blind"], "encryptedObjectReplication": true, "applicationWrites": false, "classification": false, "publicBoardPublication":{"version":1,"presentationVersion":1,"fieldConfigurationVersion":1,"deliveryVersion":1},"snapshotCheckpoints":{"version":1,"observedSequence":true},"scopeManagement":{"version":1},"personManagement":{"version":1},"scopeEnrollmentRetry":{"version":1},"deviceAccessRestoration":{"version":1},"identityCatalogAccess":{"version":1,"maximumEntries":8,"maximumResponseBytes":393216,"maximumCiphertextBytes":49152},"encryptedBlobs":{"version":1,"maximumCiphertextBytes":1048592},"blobCoverage":{"version":1,"maximumObjects":33},"encryptedArchives":{"version":1,"maximumCiphertextBytes":262160},"archiveCoverageBatches":{"version":1,"maximumObjects":64},"archiveCoverageAggregates":{"version":1,"maximumChildren":8,"maximumHeight":31},"writerPolicy":{"version":1,"maximumWriterVersion":2},"automationCredentials":{"version":1,"maximumLifetimeMs":SERVICE_CREDENTIAL_LIFETIME_MS,"scopeIdentityProof":true,"workspaceMembership":true}}});
     if let Some(url) = state.relay_origin {
         descriptor["capabilities"]["irohRelay"] = json!({ "version": 1, "url": url });
     }

@@ -2130,7 +2130,7 @@ dependencies = [
 [[package]]
 name = "meta-mesh-core"
 version = "0.1.0"
-source = "git+https://github.com/bobishh/meta-mesh.git?rev=aa140c14c617b4e185cd0ed8b2415c77e2c3e6b4#aa140c14c617b4e185cd0ed8b2415c77e2c3e6b4"
+source = "git+https://github.com/bobishh/meta-mesh.git?rev=33fa685e0c695458fbc446cc1cb982615918c4f8#33fa685e0c695458fbc446cc1cb982615918c4f8"
 dependencies = [
  "aes-gcm",
  "automerge",

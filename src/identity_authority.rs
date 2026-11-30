@@ -1108,6 +1108,19 @@ impl IdentityRequestProof {
 }
 
 impl ResourcePrincipalGrant {
+    pub fn uses_scoped_credentials(&self) -> bool {
+        self.workspace_grant
+            .payload
+            .automation
+            .as_ref()
+            .is_some_and(|scope| {
+                scope.service.is_some()
+                    || (scope.membership.is_some()
+                        && self.read_token_hash == URL_SAFE_NO_PAD.encode(Sha256::digest(b""))
+                        && self.write_token_hash.is_none())
+            })
+    }
+
     pub fn verify(
         &self,
         envelope: &SignedEnvelope<Self>,
@@ -1126,15 +1139,20 @@ impl ResourcePrincipalGrant {
             .automation
             .as_ref()
             .and_then(|scope| scope.service.as_ref());
+        let membership = workspace_grant
+            .payload
+            .automation
+            .as_ref()
+            .is_some_and(|scope| scope.membership.is_some());
         let expected_actions: &[&str] = match workspace_grant.payload.role {
             WorkspaceRole::Owner | WorkspaceRole::Editor => &["read", "write"],
             WorkspaceRole::Visitor => &["read"],
-            WorkspaceRole::Automation if service.is_some() => &["read", "write"],
+            WorkspaceRole::Automation if service.is_some() || membership => &["read", "write"],
             WorkspaceRole::Automation => {
                 return Err("Automation grant cannot access Rusty storage".into());
             }
         };
-        let token_binding_valid = if service.is_some() {
+        let token_binding_valid = if self.uses_scoped_credentials() {
             self.read_token_hash == URL_SAFE_NO_PAD.encode(Sha256::digest(b""))
                 && self.write_token_hash.is_none()
         } else {

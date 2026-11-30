@@ -35,6 +35,15 @@ fn signed<T: Serialize, E: serde::de::DeserializeOwned>(
 
 #[tokio::test]
 async fn standing_service_lease_requires_device_proof_and_stops_after_revocation() {
+    assert_scoped_automation_access(false).await;
+}
+
+#[tokio::test]
+async fn workspace_membership_keeps_storage_access_scoped_and_revocable() {
+    assert_scoped_automation_access(true).await;
+}
+
+async fn assert_scoped_automation_access(portable: bool) {
     let directory =
         std::env::temp_dir().join(format!("rusty-automation-access-{}", rand::random::<u64>()));
     let store = BlindStore::open(directory.clone()).unwrap();
@@ -101,19 +110,24 @@ async fn standing_service_lease_requires_device_proof_and_stops_after_revocation
     )
     .unwrap();
 
-    let workspace_grant: WorkspaceGrant = signed(
-        json!({
-            "kind": "workspace-grant", "version": 1, "grantId": grant_id,
-            "workspaceId": workspace, "personId": worker.person_id, "role": "automation", "accessEpoch": 1,
-            "automation": {
-                "version": 2, "boardId": "board", "fieldIds": ["source"],
-                "columns": { "lead": "lead", "interview": "interview", "rejected": "rejected" },
-                "service": { "version": 1, "definitionId": "job-intake", "issuerKeyId": issuer },
-            },
-        }),
-        &[32; 32],
-        &owner_device,
-    );
+    let mut workspace_grant_payload = json!({
+        "kind": "workspace-grant", "version": 1, "grantId": grant_id,
+        "workspaceId": workspace, "personId": worker.person_id, "role": "automation", "accessEpoch": 1,
+        "automation": {
+            "version": 2, "boardId": "board", "fieldIds": ["source"],
+            "columns": { "lead": "lead", "interview": "interview", "rejected": "rejected" },
+            "service": { "version": 1, "definitionId": "job-intake", "issuerKeyId": issuer },
+        },
+    });
+    if portable {
+        workspace_grant_payload["automation"]
+            .as_object_mut()
+            .unwrap()
+            .remove("service");
+        workspace_grant_payload["automation"]["membership"] =
+            json!({ "version": 1, "definitionId": "job-intake" });
+    }
+    let workspace_grant: WorkspaceGrant = signed(workspace_grant_payload, &[32; 32], &owner_device);
     let grant: SignedEnvelope<ResourcePrincipalGrant> = signed(
         ResourcePrincipalGrant {
             kind: "rusty-resource-principal-grant".into(),
@@ -152,7 +166,7 @@ async fn standing_service_lease_requires_device_proof_and_stops_after_revocation
     let app = router(store.clone(), origin.into(), Vec::new()).unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let http = reqwest::Client::new();
-    let proof = |method, action, path, token, body: &[u8]| {
+    let proof = |method: &str, action: &str, path: &str, token: &str, body: &[u8]| {
         let signed = test_signed_identity_request_proof(
             &worker_view,
             &[42; 32],
@@ -226,19 +240,23 @@ async fn standing_service_lease_requires_device_proof_and_stops_after_revocation
             .body(operation_body.clone())
     };
     let attested_reply = attest().send().await.unwrap();
-    assert_eq!(attested_reply.status(), StatusCode::OK);
-    let attested = attested_reply.json::<Value>().await.unwrap();
-    let attested_token = attested["credential"].as_str().unwrap();
-    let operation_credential = parse_service_credential(attested_token).unwrap();
-    assert_eq!(json!(operation_credential.payload.operation), operation);
-    let ordinary_use = inventory().bearer_auth(attested_token).header(
-        "x-rusty-identity-proof",
-        proof("GET", "read", inventory_path, attested_token, b""),
-    );
-    assert_eq!(
-        ordinary_use.send().await.unwrap().status(),
-        StatusCode::FORBIDDEN
-    );
+    if portable {
+        assert!(!attested_reply.status().is_success());
+    } else {
+        assert_eq!(attested_reply.status(), StatusCode::OK);
+        let attested = attested_reply.json::<Value>().await.unwrap();
+        let attested_token = attested["credential"].as_str().unwrap();
+        let operation_credential = parse_service_credential(attested_token).unwrap();
+        assert_eq!(json!(operation_credential.payload.operation), operation);
+        let ordinary_use = inventory().bearer_auth(attested_token).header(
+            "x-rusty-identity-proof",
+            proof("GET", "read", inventory_path, attested_token, b""),
+        );
+        assert_eq!(
+            ordinary_use.send().await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
 
     let mut revoke = ResourcePrincipalRevocationRequest {
         version: 1,
