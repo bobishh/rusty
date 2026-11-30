@@ -152,20 +152,37 @@ async fn assert_scoped_automation_access(portable: bool) {
         &[32; 32],
         &owner_device,
     );
-    store
-        .register_resource_principal_grant(
-            scope,
-            grant_id,
-            ResourcePrincipalGrantRequest { version: 1, grant },
-            origin,
-        )
-        .unwrap();
-
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let app = router(store.clone(), origin.into(), Vec::new()).unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let http = reqwest::Client::new();
+    let owner_read = store
+        .identity_authority_gate(&owner.person_id)
+        .unwrap()
+        .read_owned()
+        .await;
+    let registration = http
+        .put(format!(
+            "http://{address}/v2/scopes/{scope}/principals/{grant_id}"
+        ))
+        .json(&ResourcePrincipalGrantRequest { version: 1, grant })
+        .send();
+    tokio::pin!(registration);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), &mut registration)
+            .await
+            .is_err(),
+        "registration must wait for the owner's in-flight read"
+    );
+    drop(owner_read);
+    let registered = registration.await.unwrap();
+    assert_eq!(
+        registered.status(),
+        StatusCode::NO_CONTENT,
+        "{}",
+        registered.text().await.unwrap_or_default()
+    );
     let proof = |method: &str, action: &str, path: &str, token: &str, body: &[u8]| {
         let signed = test_signed_identity_request_proof(
             &worker_view,

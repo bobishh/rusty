@@ -3123,6 +3123,7 @@ impl BlindStore {
         }
         Ok(Some(stored))
     }
+    #[cfg(test)]
     fn register_resource_principal_grant(
         &self,
         scope: &str,
@@ -3133,6 +3134,7 @@ impl BlindStore {
         self.register_resource_principal_grant_with_status(scope, grant_id, request, origin, None)?;
         Ok(())
     }
+    // HTTP callers hold the owner and scope write gates through this commit.
     fn register_resource_principal_grant_with_status(
         &self,
         scope: &str,
@@ -3149,14 +3151,6 @@ impl BlindStore {
             return Err("Invalid storage principal grant request".into());
         }
         let payload = &request.grant.payload;
-        let owner_gate = self.identity_authority_gate(&payload.owner_person_id)?;
-        let _owner_guard = owner_gate
-            .try_write()
-            .map_err(|_| "Identity authority lock unavailable")?;
-        let scope_gate = self.resource_scope_gate(scope)?;
-        let _scope_guard = scope_gate
-            .try_write()
-            .map_err(|_| "Resource scope lock unavailable")?;
         let _guard = self.lock.lock().map_err(|_| "Storage lock unavailable")?;
         if self
             .read_resource_principal_revocation(scope, grant_id, origin)?
@@ -6410,21 +6404,38 @@ async fn storage_principal_grant(
                 .map_err(|_| failure(StatusCode::BAD_REQUEST, "Invalid principal request ID"))
         })
         .transpose()?;
+    let owner = &request.grant.payload.owner_person_id;
+    if !valid_id(owner)
+        || !valid_id(&scope)
+        || !valid_id(&grant_id)
+        || request.version != 1
+        || request_id.as_deref().is_some_and(|id| !valid_nonce(id))
+    {
+        return Err(failure(
+            StatusCode::BAD_REQUEST,
+            "Invalid storage principal grant request",
+        ));
+    }
+    let owner_gate = state
+        .store
+        .identity_authority_gate(owner)
+        .map_err(|message| failure(StatusCode::SERVICE_UNAVAILABLE, &message))?;
+    let scope_gate = state
+        .store
+        .resource_scope_gate(&scope)
+        .map_err(|message| failure(StatusCode::SERVICE_UNAVAILABLE, &message))?;
+    // Match the identity-before-scope order used by authenticated storage requests.
+    let owner_guard = owner_gate.write_owned().await;
+    let scope_guard = scope_gate.write_owned().await;
     let replacement = tokio::task::spawn_blocking(move || {
-        if let Some(request_id) = request_id {
-            state.store.register_resource_principal_grant_with_status(
-                &scope,
-                &grant_id,
-                request,
-                &origin,
-                Some(&request_id),
-            )
-        } else {
-            state
-                .store
-                .register_resource_principal_grant(&scope, &grant_id, request, &origin)
-                .map(|()| None)
-        }
+        let _guards = (owner_guard, scope_guard);
+        state.store.register_resource_principal_grant_with_status(
+            &scope,
+            &grant_id,
+            request,
+            &origin,
+            request_id.as_deref(),
+        )
     })
     .await
     .map_err(|_| failure(StatusCode::SERVICE_UNAVAILABLE, "Storage grant unavailable"))?
