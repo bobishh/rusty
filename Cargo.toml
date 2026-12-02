@@ -28,7 +28,7 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.6", features = ["cors"] }
 time = { version = "0.3.55", features = ["formatting"] }
-tincanban-authority = { git = "https://github.com/bobishh/tincanban.git", rev = "870a3697314dc3f8c64dc7bc1e9c01c4e984689d" }
+tincanban-authority = { git = "https://github.com/bobishh/tincanban.git", rev = "439ce7dff4f9ad992a6c3f0a8723a66ba0af6971" }
 opentelemetry = { version = "0.33.1", features = ["logs", "trace"] }
 opentelemetry_sdk = { version = "0.33.1", features = ["logs", "trace", "rt-tokio"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["logs", "trace", "http-json", "reqwest-blocking-client", "reqwest-rustls"] }

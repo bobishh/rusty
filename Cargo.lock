@@ -3748,7 +3748,7 @@ dependencies = [
 [[package]]
 name = "tincanban-authority"
 version = "0.1.0"
-source = "git+https://github.com/bobishh/tincanban.git?rev=870a3697314dc3f8c64dc7bc1e9c01c4e984689d#870a3697314dc3f8c64dc7bc1e9c01c4e984689d"
+source = "git+https://github.com/bobishh/tincanban.git?rev=439ce7dff4f9ad992a6c3f0a8723a66ba0af6971#439ce7dff4f9ad992a6c3f0a8723a66ba0af6971"
 dependencies = [
  "automerge",
  "base64 0.22.1",

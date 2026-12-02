@@ -471,6 +471,29 @@ fn signed_publication_rejects_cross_board_payload_expired_challenge_replay_and_s
 }
 
 #[test]
+fn valid_projection_for_another_board_cannot_replace_the_active_publication() {
+    let fixture = Fixture::new();
+    fixture.publish();
+    let mut other = projection();
+    other["board"]["id"] = json!("another-public-board");
+    assert!(validate_public_projection(&other).is_ok());
+    let result = fixture.mutate(fixture.request("update", Some(other), fixture.challenge()));
+    assert_eq!(
+        result.unwrap_err(),
+        "Publication board ID does not match route"
+    );
+    assert_eq!(
+        fixture
+            .store
+            .current_publication(BOARD)
+            .unwrap()
+            .unwrap()
+            .revision,
+        1
+    );
+}
+
+#[test]
 fn incomplete_attachment_manifest_and_invalid_threads_preserve_confirmed_snapshot() {
     let fixture = Fixture::new();
     fixture.publish();

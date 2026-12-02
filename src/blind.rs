@@ -49,8 +49,11 @@ use std::{
     },
     time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(test)]
+use tincanban_authority::public_projection::validate_public_projection;
 use tincanban_authority::public_projection::{
-    validate_automation_publication_delta, validate_public_projection,
+    public_projection_file_digests, public_projection_files, validate_automation_publication_delta,
+    validate_public_projection_for_board,
 };
 use tower_http::cors::CorsLayer;
 #[cfg(test)]
@@ -423,13 +426,7 @@ fn cleanup_orphan_public_files(directory: &Path) -> Result<(), String> {
         )
         .map_err(|_| "Invalid public publication")?;
         if let Some(projection) = record.projection.filter(|_| !record.withdrawn) {
-            if let Some(manifest) = projection.get("files").and_then(Value::as_array) {
-                for file in manifest {
-                    if let Some(hash) = file.get("sha256").and_then(Value::as_str) {
-                        active.insert(hash.to_owned());
-                    }
-                }
-            }
+            active.extend(public_projection_file_digests(&projection).map(str::to_owned));
         }
     }
     let now = SystemTime::now();
@@ -2764,9 +2761,10 @@ impl BlindStore {
             || record.revision == 0
             || (record.withdrawn && record.projection.is_some())
             || (!record.withdrawn && record.projection.is_none())
-            || record.projection.as_ref().is_some_and(|value| {
-                validate_public_projection(value).is_err() || value["board"]["id"] != board_id
-            })
+            || record
+                .projection
+                .as_ref()
+                .is_some_and(|value| validate_public_projection_for_board(value, board_id).is_err())
         {
             return Err("Public publication integrity failure".into());
         }
@@ -2791,14 +2789,13 @@ impl BlindStore {
         if revision == 0 || revision > record.revision {
             return Err("Public file revision is invalid or from the future".into());
         }
-        let manifest = record
+        let projection = record
             .projection
             .as_ref()
-            .and_then(|projection| projection["files"].as_array())
             .ok_or("Public file manifest unavailable")?;
-        let entry = manifest
-            .iter()
-            .find(|entry| entry["sha256"] == sha256)
+        let entry = public_projection_files(projection)?
+            .into_iter()
+            .find(|entry| entry.sha256 == sha256)
             .ok_or("Public file is not in the active manifest")?;
         let bytes = fs::read(
             self.directory
@@ -2807,21 +2804,14 @@ impl BlindStore {
                 .join(format!("{sha256}.bin")),
         )
         .map_err(|_| "Public file unavailable")?;
-        let size = entry["byteLength"]
-            .as_u64()
-            .ok_or("Invalid public file manifest")?;
-        if bytes.len() as u64 != size || digest(&bytes) != sha256 {
+        if bytes.len() as u64 != entry.byte_length || digest(&bytes) != sha256 {
             return Err("Public file integrity failure".into());
         }
-        let media_type = entry["mediaType"]
-            .as_str()
-            .unwrap_or("application/octet-stream")
-            .to_owned();
-        let filename = entry["fileName"]
-            .as_str()
-            .ok_or("Invalid public file name")?
-            .to_owned();
-        Ok((bytes, media_type, filename))
+        Ok((
+            bytes,
+            entry.media_type.to_owned(),
+            entry.filename.to_owned(),
+        ))
     }
     #[cfg(test)]
     fn create_public_challenge(
@@ -3320,10 +3310,7 @@ impl BlindStore {
         }
         let projection = request.projection;
         let projection_hash = if let Some(value) = &projection {
-            validate_public_projection(value)?;
-            if value["board"]["id"] != board_id {
-                return Err("Publication board ID does not match route".into());
-            }
+            validate_public_projection_for_board(value, board_id)?;
             let bytes = canonicalize_json(value)?.into_bytes();
             if bytes.len() > MAX_PUBLICATION_BYTES {
                 return Err("Public projection exceeds size limit".into());
@@ -3534,11 +3521,9 @@ impl BlindStore {
                 .and_then(|record| record.delivery_policy.clone())
         };
         if let Some(value) = &projection {
-            for file in value["files"].as_array().ok_or("Invalid public files")? {
-                let sha256 = file["sha256"]
-                    .as_str()
-                    .ok_or("Invalid public attachment digest")?;
-                let name = file["fileName"].as_str().unwrap_or("attachment");
+            for file in public_projection_files(value)? {
+                let sha256 = file.sha256;
+                let name = file.filename;
                 let bytes = fs::read(
                     self.directory
                         .join("publications")
@@ -3546,9 +3531,7 @@ impl BlindStore {
                         .join(format!("{sha256}.bin")),
                 )
                 .map_err(|_| format!("Public attachment {name} has not been staged"))?;
-                if bytes.len() as u64 != file["byteLength"].as_u64().unwrap_or(u64::MAX)
-                    || digest(&bytes) != sha256
-                {
+                if bytes.len() as u64 != file.byte_length || digest(&bytes) != sha256 {
                     return Err("Staged public attachment failed integrity validation".into());
                 }
             }
