@@ -2,7 +2,7 @@
 
 Rusty is an optional HTTP service for storing and serving immutable encrypted objects. Clients encrypt and authorize workspace history; Rusty stores opaque bytes and signs durable storage receipts. Its service key cannot decrypt objects or authorize board edits.
 
-Rusty also exposes a separate public-board publication API. Authorized clients send a selected, readable board projection for anonymous visitors. Rusty verifies the configured owner proof and signed command, but does not inspect the private workspace history behind that projection. Current public-board and private-storage capabilities remain bound to the identity and resource policies recorded by Rusty. There is no deployment-wide owner identity pin.
+Rusty also exposes a separate public-board publication API. Authorized clients send a selected, readable board projection for anonymous visitors. Rusty verifies the configured owner proof and signed command. Tincanban's authority package validates the submitted projection and the changes Automation may publish. Private workspace history stays encrypted. Public-board and private-storage capabilities are bound to their recorded identity and resource policies.
 
 ## Start a local service
 
