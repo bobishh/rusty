@@ -330,6 +330,7 @@ async fn given_person_policy_pointer_fault_then_resources_stop_until_exact_retry
     );
 }
 
+#[cfg(feature = "tincanban-publication")]
 #[tokio::test]
 async fn given_global_person_revocation_then_valid_resource_capabilities_cannot_status_challenge_stage_or_checkpoint()
  {
@@ -505,6 +506,7 @@ async fn given_global_person_revocation_then_valid_resource_capabilities_cannot_
     );
 }
 
+#[cfg(feature = "tincanban-publication")]
 #[tokio::test]
 async fn given_person_policy_when_unmanaged_publication_status_is_read_after_restart_then_only_active_devices_may_read_without_resource_creation()
  {

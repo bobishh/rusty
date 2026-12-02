@@ -625,7 +625,11 @@ Keeper controls.
 
 ```sh
 cargo test --locked
+cargo build --locked
 python3 scripts/smoke_service.py target/debug/mesh-lighthouse
+cargo test --locked --features tincanban-publication
+cargo build --locked --features tincanban-publication
+python3 scripts/smoke_service.py target/debug/mesh-lighthouse --public-boards
 node scripts/service-ui.mjs target/debug/mesh-lighthouse
 ```
 

@@ -1,4 +1,5 @@
-"""Given durable storage, verify a blind/public service preserves its identity on restart."""
+"""Verify durable identity, relay discovery, and the selected publication capability."""
+import argparse
 import http.client
 import json
 import os
@@ -13,7 +14,7 @@ import urllib.error
 import urllib.request
 
 
-def run_once(binary, directory, relay_origin=None, hosted_relay=False):
+def run_once(binary, directory, *, public_boards, relay_origin=None, hosted_relay=False):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -78,7 +79,27 @@ def run_once(binary, directory, relay_origin=None, hosted_relay=False):
             assert capabilities["modes"] == ["blind"], capabilities
             assert capabilities["applicationWrites"] is False, capabilities
             assert capabilities["classification"] is False, capabilities
-            assert capabilities["publicBoardPublication"]["version"] == 1, capabilities
+            if public_boards:
+                assert capabilities["publicBoardPublication"]["version"] == 1, capabilities
+                assert descriptor["readers"]["publicBoardPublication"] == 1, descriptor
+                assert health["readers"]["publicBoardPublication"] == 1, health
+            else:
+                assert "publicBoardPublication" not in capabilities, capabilities
+                assert "publicBoardPublication" not in descriptor["readers"], descriptor
+                assert "publicBoardPublication" not in health["readers"], health
+                for path, method in (
+                    ("/v1/public/challenges", "POST"),
+                    ("/v1/public/boards/probe", "GET"),
+                    ("/v1/public/boards/probe", "PUT"),
+                    ("/v1/public/boards/probe/files", "PUT"),
+                    ("/v1/public/boards/probe/files/1/digest", "GET"),
+                ):
+                    request = urllib.request.Request(origin + path, method=method)
+                    try:
+                        urllib.request.urlopen(request, timeout=2)
+                        raise AssertionError(f"Unexpected publication route: {method} {path}")
+                    except urllib.error.HTTPError as error:
+                        assert error.code == 404, error
             assert descriptor["publicOrigin"] == origin, descriptor
             advertised_relay = capabilities.get("irohRelay")
             assert advertised_relay == ({"version": 1, "url": relay_origin} if relay_origin else None), advertised_relay
@@ -121,10 +142,15 @@ def run_once(binary, directory, relay_origin=None, hosted_relay=False):
 
 
 if __name__ == "__main__":
-    binary = Path(sys.argv[1]).resolve(strict=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--public-boards", action="store_true")
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="rusty-process-smoke-") as directory:
-        first = run_once(binary, Path(directory))
-        second = run_once(binary, Path(directory), "https://relay.example.test")
-        third = run_once(binary, Path(directory), hosted_relay=True)
+        first = run_once(binary, Path(directory), public_boards=args.public_boards)
+        second = run_once(binary, Path(directory), public_boards=args.public_boards,
+                          relay_origin="https://relay.example.test")
+        third = run_once(binary, Path(directory), public_boards=args.public_boards, hosted_relay=True)
         assert first == second == third, "Restart changed the durable service identity"
-    print("Blind storage, public publication and durable restart passed")
+    print("Blind storage, configured discovery and durable restart passed")

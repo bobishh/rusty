@@ -2059,10 +2059,7 @@ async fn service_root_opens_connection_instructions_without_exposing_storage() {
         health["sdkSha"],
         serde_json::json!(crate::build_identity::sdk_sha())
     );
-    assert_eq!(
-        health["readers"],
-        serde_json::json!({"scopePolicy": 2, "managementPolicy": 2, "archiveStorage": 1, "publicBoardPublication": 1})
-    );
+    assert_eq!(health["readers"], reader_versions());
     let response = reqwest::get(format!("{origin}/")).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let html = response.text().await.unwrap();
@@ -2092,9 +2089,16 @@ async fn service_root_opens_connection_instructions_without_exposing_storage() {
         discovery["capabilities"]["snapshotCheckpoints"]["observedSequence"],
         json!(true)
     );
+    #[cfg(feature = "tincanban-publication")]
     assert_eq!(
         discovery["capabilities"]["publicBoardPublication"]["version"],
         1
+    );
+    #[cfg(not(feature = "tincanban-publication"))]
+    assert!(
+        discovery["capabilities"]
+            .get("publicBoardPublication")
+            .is_none()
     );
     assert_eq!(
         discovery["capabilities"]["writerPolicy"],
@@ -2175,6 +2179,30 @@ fn blind_store_starts_without_a_document_or_content_key() {
     let result = BlindStore::open(directory.clone());
     std::fs::remove_dir_all(directory).unwrap();
     assert!(result.is_ok(), "Blind store must initialize independently");
+}
+
+#[cfg(not(feature = "tincanban-publication"))]
+#[test]
+fn blind_build_preserves_publication_state_when_refusing_to_open_it() {
+    for location in ["publications/records", "management/publication-owners"] {
+        let directory = std::env::temp_dir().join(format!(
+            "rusty-blind-publications-{}",
+            rand::random::<u64>()
+        ));
+        drop(BlindStore::open(directory.clone()).unwrap());
+
+        let public = directory.join(location);
+        fs::create_dir_all(&public).unwrap();
+        let record = public.join("board.json");
+        fs::write(&record, b"existing publication").unwrap();
+
+        assert_eq!(
+            BlindStore::open(directory.clone()).err().as_deref(),
+            Some("Existing publications require the tincanban-publication build")
+        );
+        assert_eq!(fs::read(&record).unwrap(), b"existing publication");
+        fs::remove_dir_all(directory).unwrap();
+    }
 }
 
 pub(super) fn encrypted_fixture() -> BlindObject {
@@ -3628,6 +3656,7 @@ async fn two_http_clients_replicate_ciphertext_and_plaintext_intake_is_absent() 
     fs::remove_dir_all(directory).unwrap();
 }
 
+#[cfg(feature = "tincanban-publication")]
 #[tokio::test]
 async fn anonymous_public_board_route_serves_a_confirmed_projection() {
     use meta_mesh_core::sign_json_envelope;
@@ -3808,6 +3837,7 @@ fn visible_object_retry_requires_directory_durability_before_receipt() {
 // Given staged selected-board bytes and an authenticated publication controller,
 // when Rusty activates then restarts then withdraws a snapshot, anonymous readers
 // receive exact content only while its revision remains active.
+#[cfg(feature = "tincanban-publication")]
 #[tokio::test]
 async fn public_assets_and_discussions_survive_restart_and_withdrawal() {
     use meta_mesh_core::sign_json_envelope;
@@ -3982,6 +4012,7 @@ async fn public_assets_and_discussions_survive_restart_and_withdrawal() {
     fs::remove_dir_all(directory).unwrap();
 }
 
+#[cfg(feature = "tincanban-publication")]
 async fn send_public_json(request: reqwest::RequestBuilder, value: Value) -> reqwest::Response {
     request
         .header("content-type", "application/json")

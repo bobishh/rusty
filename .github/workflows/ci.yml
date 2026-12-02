@@ -56,12 +56,22 @@ jobs:
           node-version: 22
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
-      - name: Verify blind storage and public publication
+      - name: Verify standalone blind storage
         run: cargo test --locked
-      - name: Build the service binary
-        run: cargo build --locked --bin mesh-lighthouse
-      - name: Verify real process discovery and restart
-        run: python3 scripts/smoke_service.py target/debug/mesh-lighthouse
+      - name: Verify the blind-only binary loads no Tincanban authority package
+        run: |
+          dependency_tree="$(cargo tree --locked -e normal)"
+          if [[ "$dependency_tree" == *tincanban-authority* ]]; then
+            echo 'Standalone Rusty still depends on Tincanban authority'
+            exit 1
+          fi
+          cargo build --locked --bin mesh-lighthouse
+          python3 scripts/smoke_service.py target/debug/mesh-lighthouse
+      - name: Verify the deployment build with public publication
+        run: |
+          cargo test --locked --features tincanban-publication
+          cargo build --locked --features tincanban-publication --bin mesh-lighthouse
+          python3 scripts/smoke_service.py target/debug/mesh-lighthouse --public-boards
       - name: Verify immutable release sealing
         run: |
           python3 -m unittest discover -s scripts -p 'test_*.py'

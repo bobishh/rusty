@@ -8,7 +8,7 @@ COPY Cargo.toml Cargo.lock ./
 RUN mkdir src \
     && printf 'pub fn dependency_cache() {}\n' > src/lib.rs \
     && printf 'fn main() {}\n' > src/main.rs \
-    && cargo build --release --locked \
+    && cargo build --release --locked --features tincanban-publication \
     && rm -rf src
 
 COPY src ./src
@@ -18,7 +18,7 @@ ARG RUSTY_SDK_SHA=unknown
 ENV RUSTY_SDK_SHA=$RUSTY_SDK_SHA
 # Rebuild only the root package after replacing the placeholder sources.
 RUN touch src/lib.rs src/main.rs \
-    && cargo build --release --locked
+    && cargo build --release --locked --features tincanban-publication
 
 FROM debian:bookworm-slim
 LABEL service="mesh-lighthouse"

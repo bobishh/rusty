@@ -933,6 +933,7 @@ async fn given_migrated_scope_management_when_enrolling_then_require_signed_mana
     );
 }
 
+#[cfg(feature = "tincanban-publication")]
 #[tokio::test]
 async fn given_migrated_board_management_when_publishing_or_staging_then_require_signed_revision() {
     let fixture = Fixture::new().await;
@@ -1514,6 +1515,7 @@ async fn given_independent_owners_when_using_one_rusty_then_each_controls_only_o
     }
 }
 
+#[cfg(feature = "tincanban-publication")]
 #[tokio::test]
 async fn given_conflicting_signed_owner_records_when_resolving_publication_owner_then_reject_instead_of_selecting_one()
  {

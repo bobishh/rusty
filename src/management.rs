@@ -90,6 +90,7 @@ struct ManagementControllerTransfer {
     transferred_at: u64,
 }
 // Separate from the publication projection so existing readers retain their schema.
+#[cfg(feature = "tincanban-publication")]
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PublicationOwner {
@@ -297,6 +298,7 @@ impl BlindStore {
             let effective = self.effective_management_identity(kind, id, &record)?;
             return Ok(trusted_identity_matches(&effective, identity));
         }
+        #[cfg(feature = "tincanban-publication")]
         if kind == "board"
             && self
                 .stored_publication_owner(id)?
@@ -310,15 +312,19 @@ impl BlindStore {
                 .owner_person_id
                 .as_ref()
                 .is_none_or(|owner| owner == &identity.person_id)),
+            #[cfg(feature = "tincanban-publication")]
             "board" => Ok(self
                 .current_publication(id)?
                 .is_none_or(|publication| publication.controller_person_id == identity.person_id)),
+            #[cfg(not(feature = "tincanban-publication"))]
+            "board" => Ok(true),
             "person" => Ok(id == identity.person_id),
             "scope" => Ok(true),
             _ => Ok(false),
         }
     }
 
+    #[cfg(feature = "tincanban-publication")]
     fn stored_publication_owner(&self, board_id: &str) -> Result<Option<PublicIdentity>, String> {
         resource("board", board_id)?;
         let path = self
@@ -363,6 +369,7 @@ impl BlindStore {
 
     // Call only after the complete publication command and projection are verified.
     // Persist before the projection: a crash retains the authorized original owner.
+    #[cfg(feature = "tincanban-publication")]
     pub(super) fn retain_publication_owner(
         &self,
         board_id: &str,
@@ -406,6 +413,7 @@ impl BlindStore {
     }
 
     // A delivery writer never supplies its own identity as the board owner.
+    #[cfg(feature = "tincanban-publication")]
     pub(super) fn publication_owner(
         &self,
         board_id: &str,
@@ -986,6 +994,7 @@ impl BlindStore {
                 },
             );
         }
+        #[cfg(feature = "tincanban-publication")]
         self.transfer_publication_owners(
             previous_person_id,
             successor_identity,
@@ -997,6 +1006,7 @@ impl BlindStore {
         Ok(targets)
     }
 
+    #[cfg(feature = "tincanban-publication")]
     fn transfer_publication_owners(
         &self,
         previous_person_id: &str,
@@ -1648,6 +1658,7 @@ impl BlindStore {
         )
     }
 
+    #[cfg(feature = "tincanban-publication")]
     pub(super) fn create_managed_public_challenge(
         &self,
         request: PublicChallengeRequest,
@@ -1686,6 +1697,7 @@ impl BlindStore {
         )
     }
 
+    #[cfg(feature = "tincanban-publication")]
     pub(super) fn create_public_delivery_challenge(
         &self,
         request: PublicChallengeRequest,
