@@ -1126,14 +1126,7 @@ impl ResourcePrincipalGrant {
             && self.actions == previous.actions
             && service.definition_id == membership.definition_id
             && service.issuer_key_id == self.service_id
-            && old.version == new.version
-            && old.board_id == new.board_id
-            && old.columns == new.columns
-            && old.field_ids.len() == new.field_ids.len()
-            && old
-                .field_ids
-                .iter()
-                .all(|field| new.field_ids.contains(field))
+            && old.claims() == new.claims()
     }
 
     pub fn uses_scoped_credentials(&self) -> bool {

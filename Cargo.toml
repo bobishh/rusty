@@ -22,7 +22,7 @@ hmac = "0.12"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 iroh-relay = { version = "=0.98.0", default-features = false, features = ["server"] }
-meta-mesh-core = { git = "https://github.com/bobishh/meta-mesh.git", rev = "0e66ccbbcad1d31d05d78f69aba0ee86b1c4daef" }
+meta-mesh-core = { git = "https://github.com/bobishh/meta-mesh.git", rev = "13c2a76ba93c61172376be9cdfbab0872b680fbc" }
 rand = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }
@@ -31,7 +31,7 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.6", features = ["cors"] }
 time = { version = "0.3.55", features = ["formatting"] }
-tincanban-authority = { git = "https://github.com/bobishh/tincanban.git", rev = "439ce7dff4f9ad992a6c3f0a8723a66ba0af6971", optional = true }
+tincanban-authority = { git = "https://github.com/bobishh/tincanban.git", rev = "948350689a03cd65e08c4e6d50c8685a3189dec3", optional = true }
 opentelemetry = { version = "0.33.1", features = ["logs", "trace"] }
 opentelemetry_sdk = { version = "0.33.1", features = ["logs", "trace", "rt-tokio"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["logs", "trace", "http-json", "reqwest-blocking-client", "reqwest-rustls"] }

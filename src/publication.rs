@@ -5,7 +5,7 @@ use meta_mesh_core::{WorkspaceRole, verify_workspace_grant};
 use tincanban_authority::public_projection::validate_public_projection;
 use tincanban_authority::public_projection::{
     public_projection_file_digests, public_projection_files, validate_automation_publication_delta,
-    validate_public_projection_for_board,
+    validate_automation_publication_scope, validate_public_projection_for_board,
 };
 
 const MAX_PUBLICATION_BYTES: usize = 2 * 1024 * 1024;
@@ -160,9 +160,7 @@ fn validate_public_board_delivery_policy(
             || !grant_ids.insert(grant_payload.grant_id.as_str())
             || revoked_grants.contains(&grant_payload.grant_id)
             || grant_payload.automation.as_ref().is_some_and(|scope| {
-                scope.board_id != board_id
-                    || scope.service.is_some()
-                    || scope.is_expired_at(now.into())
+                validate_automation_publication_scope(scope, board_id, now.into()).is_err()
             })
         {
             return Err("Invalid public delivery grant".into());
@@ -236,7 +234,7 @@ pub(super) fn authorize_public_delivery_writer(
             .iter()
             .any(|id| id == &grant_payload.grant_id)
         || grant_payload.automation.as_ref().is_some_and(|scope| {
-            scope.board_id != board_id || scope.service.is_some() || scope.is_expired_at(now.into())
+            validate_automation_publication_scope(scope, board_id, now.into()).is_err()
         })
     {
         return Err("Public delivery writer is not authorized".into());

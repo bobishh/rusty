@@ -2131,7 +2131,7 @@ dependencies = [
 [[package]]
 name = "meta-mesh-core"
 version = "0.1.0"
-source = "git+https://github.com/bobishh/meta-mesh.git?rev=0e66ccbbcad1d31d05d78f69aba0ee86b1c4daef#0e66ccbbcad1d31d05d78f69aba0ee86b1c4daef"
+source = "git+https://github.com/bobishh/meta-mesh.git?rev=13c2a76ba93c61172376be9cdfbab0872b680fbc#13c2a76ba93c61172376be9cdfbab0872b680fbc"
 dependencies = [
  "aes-gcm",
  "automerge",
@@ -3748,12 +3748,16 @@ dependencies = [
 [[package]]
 name = "tincanban-authority"
 version = "0.1.0"
-source = "git+https://github.com/bobishh/tincanban.git?rev=439ce7dff4f9ad992a6c3f0a8723a66ba0af6971#439ce7dff4f9ad992a6c3f0a8723a66ba0af6971"
+source = "git+https://github.com/bobishh/tincanban.git?rev=948350689a03cd65e08c4e6d50c8685a3189dec3#948350689a03cd65e08c4e6d50c8685a3189dec3"
 dependencies = [
  "automerge",
  "base64 0.22.1",
  "meta-mesh-core",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "time",
+ "url",
 ]
 
 [[package]]

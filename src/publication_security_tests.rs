@@ -1,7 +1,7 @@
 use super::*;
 use meta_mesh_core::{
-    AutomationGrantColumns, AutomationGrantScope, DeviceCertificatePayload, WorkspaceGrant,
-    WorkspaceGrantPayload, WorkspaceRole, sign_device_certificate,
+    DeviceCertificatePayload, WorkspaceGrant, WorkspaceGrantPayload, WorkspaceRole,
+    sign_device_certificate,
 };
 
 const ORIGIN: &str = "https://rusty.example";
@@ -924,74 +924,77 @@ fn given_owner_signed_board_policy_when_editor_grant_is_current_then_delivery_is
 }
 
 #[test]
-fn given_revoked_or_out_of_scope_grant_when_validating_delivery_policy_then_reject() {
+fn given_revoked_out_of_scope_or_invalid_grant_when_validating_delivery_policy_then_reject() {
     let fixture = Fixture::new();
     let editor_id = public_key_id(&public_key_from_seed(&[71; 32]).unwrap()).unwrap();
-    let automation_payload = WorkspaceGrantPayload {
+    for (board_id, lead_column, revoked) in [
+        (BOARD, "lead", true),
+        ("another-board", "lead", false),
+        (BOARD, "interview", false),
+    ] {
+        let automation_payload = WorkspaceGrantPayload {
         kind: "workspace-grant".into(),
         version: 1,
         grant_id: "automation-grant-1".into(),
         workspace_id: "workspace-one".into(),
-        person_id: editor_id,
+        person_id: editor_id.clone(),
         role: WorkspaceRole::Automation,
         access_epoch: Some(3),
-        automation: Some(AutomationGrantScope {
-            version: 1,
-            board_id: "another-board".into(),
-            columns: AutomationGrantColumns {
-                lead: "lead".into(),
-                applied: None,
-                interview: "interview".into(),
-                rejected: "rejected".into(),
-            },
-            field_ids: vec!["field".into()],
-            expires_at: Some(1_900_000_000_000),
-            service: None,
-            membership: None,
-        }),
+        automation: Some(
+            serde_json::from_value(json!({
+                "version": 1, "boardId": board_id, "fieldIds": ["field"],
+                "columns": {"lead": lead_column, "interview": "interview", "rejected": "rejected"},
+                "expiresAt": 1_900_000_000_000_u64,
+            }))
+            .unwrap(),
+        ),
     };
-    let grant = sign_json_envelope(
-        &[61; 32],
-        serde_json::to_value(automation_payload).unwrap(),
-        &fixture.owner.identity.person_id,
-        "MATCH/1",
-    )
-    .unwrap();
-    let grant: WorkspaceGrant =
-        serde_json::from_value(serde_json::to_value(grant).unwrap()).unwrap();
-    let payload = PublicBoardDeliveryPolicy {
-        kind: "rusty-public-board-delivery-policy".into(),
-        version: 1,
-        workspace_id: "workspace-one".into(),
-        board_id: BOARD.into(),
-        generation: 1,
-        access_epoch: 3,
-        enabled: true,
-        accepted_grants: vec![grant],
-        revoked_grant_ids: vec!["automation-grant-1".into()],
-        revoked_device_ids: vec![],
-    };
-    let policy = sign_json_envelope(
-        &[61; 32],
-        serde_json::to_value(payload).unwrap(),
-        &fixture.owner.identity.person_id,
-        "MATCH/1",
-    )
-    .unwrap();
-    let evidence = PublicBoardDeliveryPolicyEvidence {
-        policy: serde_json::from_value(serde_json::to_value(policy).unwrap()).unwrap(),
-        owner_certificates: vec![],
-    };
-    assert!(
-        validate_public_board_delivery_policy(
-            &evidence,
-            &fixture.owner,
-            BOARD,
-            None,
-            1_800_000_000_000,
+        let grant = sign_json_envelope(
+            &[61; 32],
+            serde_json::to_value(automation_payload).unwrap(),
+            &fixture.owner.identity.person_id,
+            "MATCH/1",
         )
-        .is_err()
-    );
+        .unwrap();
+        let grant: WorkspaceGrant =
+            serde_json::from_value(serde_json::to_value(grant).unwrap()).unwrap();
+        let payload = PublicBoardDeliveryPolicy {
+            kind: "rusty-public-board-delivery-policy".into(),
+            version: 1,
+            workspace_id: "workspace-one".into(),
+            board_id: BOARD.into(),
+            generation: 1,
+            access_epoch: 3,
+            enabled: true,
+            accepted_grants: vec![grant],
+            revoked_grant_ids: revoked
+                .then(|| "automation-grant-1".into())
+                .into_iter()
+                .collect(),
+            revoked_device_ids: vec![],
+        };
+        let policy = sign_json_envelope(
+            &[61; 32],
+            serde_json::to_value(payload).unwrap(),
+            &fixture.owner.identity.person_id,
+            "MATCH/1",
+        )
+        .unwrap();
+        let evidence = PublicBoardDeliveryPolicyEvidence {
+            policy: serde_json::from_value(serde_json::to_value(policy).unwrap()).unwrap(),
+            owner_certificates: vec![],
+        };
+        assert!(
+            validate_public_board_delivery_policy(
+                &evidence,
+                &fixture.owner,
+                BOARD,
+                None,
+                1_800_000_000_000,
+            )
+            .is_err()
+        );
+    }
 }
 
 #[test]
@@ -1310,20 +1313,11 @@ impl DeliveryWriter {
             person_id,
             role,
             access_epoch: Some(3),
-            automation: (role == WorkspaceRole::Automation).then_some(AutomationGrantScope {
-                version: 1,
-                board_id: BOARD.into(),
-                columns: AutomationGrantColumns {
-                    lead: "lead".into(),
-                    applied: Some("applied".into()),
-                    interview: "interview".into(),
-                    rejected: "rejected".into(),
-                },
-                field_ids: vec!["source".into()],
-                expires_at: Some(1_900_000_000_000),
-                service: None,
-                membership: None,
-            }),
+            automation: (role == WorkspaceRole::Automation).then(|| serde_json::from_value(json!({
+                "version": 1, "boardId": BOARD, "fieldIds": ["source"],
+                "columns": {"lead": "lead", "applied": "applied", "interview": "interview", "rejected": "rejected"},
+                "expiresAt": 1_900_000_000_000_u64,
+            })).unwrap()),
         };
         let grant: WorkspaceGrant = serde_json::from_value(
             serde_json::to_value(
