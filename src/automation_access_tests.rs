@@ -115,14 +115,13 @@ async fn assert_scoped_automation_access(portable: bool, migrate: bool) {
     )
     .unwrap();
 
-    let request = |grant_id: &str, portable: bool, board_id: &str| {
+    let request = |grant_id: &str, portable: bool, dataset_id: &str| {
         let mut workspace_grant_payload = json!({
             "kind": "workspace-grant", "version": 1, "grantId": grant_id,
             "workspaceId": workspace, "personId": worker.person_id, "role": "automation", "accessEpoch": 1,
             "automation": {
-                "version": 2, "boardId": board_id, "fieldIds": ["source"],
-                "columns": { "lead": "lead", "interview": "interview", "rejected": "rejected" },
-                "service": { "version": 1, "definitionId": "job-intake", "issuerKeyId": issuer },
+                "datasetId": dataset_id, "actions": ["scan", "reconcile"],
+                "service": { "version": 1, "definitionId": "inventory", "issuerKeyId": issuer },
             },
         });
         if portable {
@@ -131,7 +130,7 @@ async fn assert_scoped_automation_access(portable: bool, migrate: bool) {
                 .unwrap()
                 .remove("service");
             workspace_grant_payload["automation"]["membership"] =
-                json!({ "version": 1, "definitionId": "job-intake" });
+                json!({ "version": 1, "definitionId": "inventory" });
         }
         let workspace_grant: WorkspaceGrant =
             signed(workspace_grant_payload, &[32; 32], &owner_device);
@@ -161,7 +160,7 @@ async fn assert_scoped_automation_access(portable: bool, migrate: bool) {
         );
         ResourcePrincipalGrantRequest { version: 1, grant }
     };
-    let previous_request = || request("previous-automation-approval", false, "board");
+    let previous_request = || request("previous-automation-approval", false, "warehouse");
     if migrate {
         let previous = previous_request();
         store
@@ -172,10 +171,10 @@ async fn assert_scoped_automation_access(portable: bool, migrate: bool) {
                 origin,
             )
             .unwrap();
-        let other_board = request(grant_id, true, "another-board");
+        let other_dataset = request(grant_id, true, "another-warehouse");
         assert!(
             store
-                .register_resource_principal_grant(scope, grant_id, other_board, origin)
+                .register_resource_principal_grant(scope, grant_id, other_dataset, origin)
                 .is_err()
         );
     }
@@ -193,7 +192,7 @@ async fn assert_scoped_automation_access(portable: bool, migrate: bool) {
         .put(format!(
             "http://{address}/v2/scopes/{scope}/principals/{grant_id}"
         ))
-        .json(&request(grant_id, portable, "board"))
+        .json(&request(grant_id, portable, "warehouse"))
         .send();
     tokio::pin!(registration);
     assert!(
@@ -215,7 +214,7 @@ async fn assert_scoped_automation_access(portable: bool, migrate: bool) {
             .register_resource_principal_grant(
                 scope,
                 grant_id,
-                request(grant_id, true, "board"),
+                request(grant_id, true, "warehouse"),
                 origin,
             )
             .unwrap();
