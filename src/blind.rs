@@ -55,8 +55,8 @@ use tower_http::cors::CorsLayer;
 mod archive_tests;
 #[path = "archives.rs"]
 mod archives;
-#[path = "blobs.rs"]
-mod blobs;
+#[path = "blob_chunks.rs"]
+mod blob_chunks;
 #[path = "checkpoint.rs"]
 mod checkpoint;
 #[path = "identity_catalog_access.rs"]
@@ -138,26 +138,9 @@ fn scope_snapshot_contains(
                 })
         })
 }
-fn validate_writer_version(version: u8) -> Result<(), String> {
-    if matches!(version, 1 | 2) {
-        Ok(())
-    } else {
-        Err("Unsupported writer version".into())
-    }
-}
-fn require_writer_version(policy: &ScopePolicy, writer_version: u8) -> Result<(), String> {
-    validate_writer_version(writer_version)?;
-    if writer_version < policy.minimum_writer_version {
-        return Err("Writer upgrade required".into());
-    }
-    Ok(())
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct WriterQuery {
-    #[serde(default = "legacy_writer_version")]
-    writer_version: u8,
+struct ObjectUploadQuery {
     #[serde(default)]
     observed_sequence: u64,
 }
@@ -216,8 +199,6 @@ impl BlindObject {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ScopePolicy {
     revision: u64,
-    #[serde(default = "legacy_writer_version")]
-    minimum_writer_version: u8,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     requires_identity_proof: bool,
     read_mac: String,
@@ -245,9 +226,6 @@ struct CompletedScopePurposeUpdate {
     request_id: String,
     request_hash: String,
     receipt: SignedEnvelope<Value>,
-}
-fn legacy_writer_version() -> u8 {
-    1
 }
 // Owner proof for one resource, derived from the request or stored policy.
 #[derive(Clone)]
@@ -296,8 +274,6 @@ struct ScopeEnrollmentAuthorization {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     management_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    minimum_writer_version: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     scope_purpose: Option<String>,
     read_token_hash: String,
     write_token_hash: String,
@@ -312,16 +288,6 @@ struct ScopeApproval {
     read_token: String,
     write_token: String,
     revoked: bool,
-}
-#[cfg(test)]
-fn set_scope_writer_floor_for_test(store: &BlindStore, scope: &str, minimum_writer_version: u8) {
-    let mut policy = store.policy(scope).unwrap();
-    policy.minimum_writer_version = minimum_writer_version;
-    atomic_write(
-        &store.scope_dir(scope).unwrap().join("policy.json"),
-        &serde_json::to_vec(&policy).unwrap(),
-    )
-    .unwrap();
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -352,15 +318,6 @@ fn scope_enrollment_receipt_payload(
         "challengeId": request.authorization.payload.challenge_id,
         "authorizationHash": authorization_hash
     });
-    if request
-        .authorization
-        .payload
-        .minimum_writer_version
-        .is_some()
-        || policy.minimum_writer_version > 1
-    {
-        receipt["minimumWriterVersion"] = json!(policy.minimum_writer_version);
-    }
     if let Some(scope_purpose) = request.authorization.payload.scope_purpose.as_deref() {
         receipt["scopePurpose"] = json!(scope_purpose);
     }
@@ -2299,15 +2256,14 @@ impl BlindStore {
         Ok(self.directory.join("scopes").join(scope))
     }
     fn policy(&self, scope: &str) -> Result<ScopePolicy, String> {
-        let policy: ScopePolicy = serde_json::from_slice(
+        let mut stored: serde_json::Map<String, Value> = serde_json::from_slice(
             &fs::read(self.scope_dir(scope)?.join("policy.json"))
                 .map_err(|_| "Scope unavailable")?,
         )
         .map_err(|_| "Invalid scope policy")?;
-        if !matches!(policy.minimum_writer_version, 1 | 2) {
-            return Err("Invalid scope writer policy".into());
-        }
-        Ok(policy)
+        // A retired field in existing scope data has no effect on access.
+        stored.remove("minimumWriterVersion");
+        serde_json::from_value(Value::Object(stored)).map_err(|_| "Invalid scope policy".into())
     }
     fn authorize<'a>(
         &self,
@@ -2364,11 +2320,6 @@ impl BlindStore {
             .ok_or("Storage policy revision exhausted")?;
         let policy = ScopePolicy {
             revision: next,
-            minimum_writer_version: existing_policy
-                .as_ref()
-                .map_or_else(legacy_writer_version, |policy| {
-                    policy.minimum_writer_version
-                }),
             requires_identity_proof: existing_policy
                 .is_some_and(|policy| policy.requires_identity_proof),
             read_mac: self.token_mac(scope, &approval.read_token)?,
@@ -2584,7 +2535,6 @@ impl BlindStore {
         } else {
             ScopePolicy {
                 revision: 0,
-                minimum_writer_version: legacy_writer_version(),
                 requires_identity_proof: false,
                 read_mac: String::new(),
                 write_mac: String::new(),
@@ -2647,15 +2597,13 @@ impl BlindStore {
             return Err("Enrollment challenge binding or expiry invalid".into());
         }
         let concurrent_confirmation = expected_revision.checked_add(1) == Some(current.revision);
-        let current_floor_confirmation = current.revision == expected_revision
-            && proof.minimum_writer_version == Some(2)
-            && current.minimum_writer_version == 2;
-        // Equivalent explicit floor-2 confirmations from another owner device
-        // preserve the canonical policy revision instead of creating divergent client state.
-        if (concurrent_confirmation || current_floor_confirmation)
+        if concurrent_confirmation
             && current.owner_person_id.as_ref() == Some(&request.identity.person_id)
             && current.revoked == request.revoked
-            && proof.minimum_writer_version == Some(current.minimum_writer_version)
+            && proof
+                .scope_purpose
+                .as_ref()
+                .is_none_or(|purpose| current.scope_purpose.as_ref() == Some(purpose))
             && current.read_mac == self.token_mac(scope, &request.read_token)?
             && current.write_mac == self.token_mac(scope, &request.write_token)?
         {
@@ -2670,12 +2618,6 @@ impl BlindStore {
         if current.revision != expected_revision {
             return Err("Storage policy revision conflict".into());
         }
-        if proof
-            .minimum_writer_version
-            .is_some_and(|version| !matches!(version, 1 | 2))
-        {
-            return Err("Unsupported minimum writer version".into());
-        }
         if current
             .owner_person_id
             .as_ref()
@@ -2689,11 +2631,6 @@ impl BlindStore {
             .ok_or("Storage policy revision exhausted")?;
         let mut policy = ScopePolicy {
             revision,
-            minimum_writer_version: current.minimum_writer_version.max(
-                proof
-                    .minimum_writer_version
-                    .unwrap_or(current.minimum_writer_version),
-            ),
             requires_identity_proof: current.requires_identity_proof,
             read_mac: self.token_mac(scope, &request.read_token)?,
             write_mac: self.token_mac(scope, &request.write_token)?,
@@ -2824,6 +2761,7 @@ impl BlindStore {
         }
         Ok(objects)
     }
+    #[cfg(test)]
     fn save(
         &self,
         scope: &str,
@@ -2831,25 +2769,14 @@ impl BlindStore {
         object: BlindObject,
         request_id: &str,
     ) -> Result<SignedEnvelope<Value>, String> {
-        self.save_for_writer(scope, token, object, request_id, legacy_writer_version())
+        self.save_at_sequence(scope, token, object, request_id, 0)
     }
-    fn save_for_writer(
-        &self,
-        scope: &str,
-        token: &str,
-        object: BlindObject,
-        request_id: &str,
-        writer_version: u8,
-    ) -> Result<SignedEnvelope<Value>, String> {
-        self.save_for_writer_at_sequence(scope, token, object, request_id, writer_version, 0)
-    }
-    fn save_for_writer_at_sequence<'a>(
+    fn save_at_sequence<'a>(
         &self,
         scope: &str,
         token: impl Into<StorageAuthorization<'a>>,
         object: BlindObject,
         request_id: &str,
-        writer_version: u8,
         observed_sequence: u64,
     ) -> Result<SignedEnvelope<Value>, String> {
         object.validate(scope)?;
@@ -2861,7 +2788,6 @@ impl BlindStore {
         }
         let _guard = self.lock.lock().map_err(|_| "Storage lock unavailable")?;
         let policy = self.authorize(scope, token, true)?;
-        require_writer_version(&policy, writer_version)?;
         let object_id = object.id()?;
         let path = self
             .scope_dir(scope)?
@@ -3223,12 +3149,9 @@ pub fn router_with_relay(
             get(download).put(upload),
         )
         .route(
-            "/v2/scopes/{scope}/blobs/{object_id}",
-            get(blobs::download).put(blobs::upload),
-        )
-        .route(
-            "/v2/scopes/{scope}/blob-coverage",
-            axum::routing::post(blobs::coverage).layer(DefaultBodyLimit::max(16 * 1024)),
+            "/v2/scopes/{scope}/blob-chunks/{object_id}",
+            get(blob_chunks::download).put(blob_chunks::upload)
+                .layer(DefaultBodyLimit::max(blob_chunks::MAX_CIPHERTEXT_BYTES)),
         )
         .route(
             "/v2/scopes/{scope}/archives/{object_id}",
@@ -3357,7 +3280,12 @@ async fn identity_request_gate(
         Err(error) => return error.into_response(),
     };
     let (mut parts, request_body) = request.into_parts();
-    let body = match to_bytes(request_body, (MAX_OBJECT_BYTES * 2) as usize).await {
+    let limit = if segments[4] == "blob-chunks" {
+        blob_chunks::MAX_CIPHERTEXT_BYTES
+    } else {
+        MAX_OBJECT_BYTES * 2
+    };
+    let body = match to_bytes(request_body, limit).await {
         Ok(body) => body,
         Err(_) => {
             return failure(StatusCode::BAD_REQUEST, "Storage request body unavailable")
@@ -3633,7 +3561,7 @@ async fn discovery(State(state): State<HttpState>) -> Result<Json<Value>, ApiErr
             "readers": reader_versions(),
         "service": {"serviceId": service_id, "publicKey": public_key},
         "identityAuthorityEnforcement": state.store.identity_authority_enforcement(),
-        "capabilities": {"modes": ["blind"], "encryptedObjectReplication": true, "applicationWrites": false, "classification": false, "snapshotCheckpoints":{"version":1,"observedSequence":true},"scopeManagement":{"version":1},"personManagement":{"version":1},"scopeEnrollmentRetry":{"version":1},"deviceAccessRestoration":{"version":1},"identityCatalogAccess":{"version":1,"maximumEntries":8,"maximumResponseBytes":393216,"maximumCiphertextBytes":49152},"encryptedBlobs":{"version":1,"maximumCiphertextBytes":1048592},"blobCoverage":{"version":1,"maximumObjects":33},"encryptedArchives":{"version":1,"maximumCiphertextBytes":262160},"archiveCoverageBatches":{"version":1,"maximumObjects":64},"archiveCoverageAggregates":{"version":1,"maximumChildren":8,"maximumHeight":31},"writerPolicy":{"version":1,"maximumWriterVersion":2},"automationCredentials":{"version":1,"maximumLifetimeMs":SERVICE_CREDENTIAL_LIFETIME_MS,"scopeIdentityProof":true,"workspaceMembership":true}}});
+        "capabilities": {"modes": ["blind"], "encryptedObjectReplication": true, "applicationWrites": false, "classification": false, "snapshotCheckpoints":{"version":1,"observedSequence":true},"scopeManagement":{"version":1},"personManagement":{"version":1},"scopeEnrollmentRetry":{"version":1},"deviceAccessRestoration":{"version":1},"identityCatalogAccess":{"version":1,"maximumEntries":8,"maximumResponseBytes":393216,"maximumCiphertextBytes":49152},"encryptedBlobChunks":{"maximumCiphertextBytes":blob_chunks::MAX_CIPHERTEXT_BYTES},"encryptedArchives":{"version":1,"maximumCiphertextBytes":262160},"archiveCoverageBatches":{"version":1,"maximumObjects":64},"archiveCoverageAggregates":{"version":1,"maximumChildren":8,"maximumHeight":31},"automationCredentials":{"version":1,"maximumLifetimeMs":SERVICE_CREDENTIAL_LIFETIME_MS,"scopeIdentityProof":true,"workspaceMembership":true}}});
     #[cfg(feature = "tincanban-publication")]
     {
         descriptor["capabilities"]["publicBoardPublication"] = publication::capability();
@@ -4189,7 +4117,7 @@ async fn upload(
     RoutePath((scope, object_id)): RoutePath<(String, String)>,
     headers: HeaderMap,
     token: StorageAuthorization<'static>,
-    Query(query): Query<WriterQuery>,
+    Query(query): Query<ObjectUploadQuery>,
     Json(object): Json<BlindObject>,
 ) -> Result<Json<SignedEnvelope<Value>>, ApiError> {
     let request_id = headers
@@ -4211,7 +4139,6 @@ async fn upload(
             "Ciphertext object hash mismatch",
         ));
     }
-    let writer_version = query.writer_version;
     if query.observed_sequence > MAX_SAFE_JS_INTEGER {
         return Err(failure(
             StatusCode::BAD_REQUEST,
@@ -4220,14 +4147,9 @@ async fn upload(
     }
     let observed_sequence = query.observed_sequence;
     let receipt = tokio::task::spawn_blocking(move || {
-        state.store.save_for_writer_at_sequence(
-            &scope,
-            token,
-            object,
-            &request_id,
-            writer_version,
-            observed_sequence,
-        )
+        state
+            .store
+            .save_at_sequence(&scope, token, object, &request_id, observed_sequence)
     })
     .await
     .map_err(|_| failure(StatusCode::SERVICE_UNAVAILABLE, "Storage unavailable"))?
@@ -4236,12 +4158,6 @@ async fn upload(
             return (
                 StatusCode::CONFLICT,
                 Json(json!({"code":"checkpoint_generation_required","message":message})),
-            );
-        }
-        if message.contains("Writer") || message.contains("writer") {
-            return (
-                StatusCode::UPGRADE_REQUIRED,
-                Json(json!({"code":"writer_upgrade_required","message":message})),
             );
         }
         failure(

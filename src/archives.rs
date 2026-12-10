@@ -84,7 +84,7 @@ impl BlindStore {
         {
             return Ok(*usage);
         }
-        let usage = blobs::directory_usage(&self.scope_dir(scope)?.join("archives"))?;
+        let usage = blob_chunks::directory_usage(&self.scope_dir(scope)?.join("archives"))?;
         self.archive_usage
             .lock()
             .map_err(|_| "Archive usage cache unavailable")?
@@ -121,13 +121,12 @@ impl BlindStore {
         }
         Ok(object)
     }
-    pub(super) fn save_archive_for_writer<'a>(
+    pub(super) fn save_archive<'a>(
         &self,
         scope: &str,
         token: impl Into<StorageAuthorization<'a>>,
         object: BlindObject,
         request_id: &str,
-        writer_version: u8,
     ) -> Result<SignedEnvelope<Value>, String> {
         validate(&object, scope)?;
         if !(20..=64).contains(&request_id.len()) || !valid_id(request_id) {
@@ -135,10 +134,6 @@ impl BlindStore {
         }
         let _guard = self.lock.lock().map_err(|_| "Storage lock unavailable")?;
         let policy = self.authorize(scope, token, true)?;
-        if policy.minimum_writer_version < 2 {
-            return Err("Writer policy required for encrypted archives".into());
-        }
-        require_writer_version(&policy, writer_version)?;
         let id = object.id()?;
         let scope_dir = self.scope_dir(scope)?;
         let directory = scope_dir.join("archives");
@@ -216,18 +211,6 @@ impl BlindStore {
 }
 
 fn storage_failure(message: String) -> ApiError {
-    if message == "Writer policy required for encrypted archives" {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({"code":"writer_policy_required","message":message})),
-        );
-    }
-    if message == "Writer upgrade required" || message == "Unsupported writer version" {
-        return (
-            StatusCode::UPGRADE_REQUIRED,
-            Json(json!({"code":"writer_upgrade_required","message":message})),
-        );
-    }
     let status = if message.contains("access") || message == "Scope unavailable" {
         StatusCode::FORBIDDEN
     } else if message == "Archive object unavailable" {
@@ -244,9 +227,15 @@ pub(super) async fn upload(
     RoutePath((scope, id)): RoutePath<(String, String)>,
     headers: HeaderMap,
     token: StorageAuthorization<'static>,
-    Query(query): Query<WriterQuery>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     Json(object): Json<BlindObject>,
 ) -> Result<impl IntoResponse, ApiError> {
+    if query.is_some_and(|query| !query.is_empty()) {
+        return Err(failure(
+            StatusCode::BAD_REQUEST,
+            "Archive upload does not accept query parameters",
+        ));
+    }
     validate(&object, &scope).map_err(|e| failure(StatusCode::BAD_REQUEST, &e))?;
     if !canonical_id(&id)
         || object
@@ -271,9 +260,7 @@ pub(super) async fn upload(
         })?
         .to_owned();
     let receipt = tokio::task::spawn_blocking(move || {
-        state
-            .store
-            .save_archive_for_writer(&scope, token, object, &request, query.writer_version)
+        state.store.save_archive(&scope, token, object, &request)
     })
     .await
     .map_err(|_| {

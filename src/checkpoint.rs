@@ -61,8 +61,6 @@ struct Authorization {
     policy_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     management_revision: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    writer_version: Option<u8>,
     expected_sequence: u64,
     object_id: String,
     request_id: String,
@@ -219,10 +217,6 @@ impl BlindStore {
         {
             return Err("Checkpoint authorization binding invalid".into());
         }
-        require_writer_version(
-            &policy,
-            proof.writer_version.unwrap_or_else(legacy_writer_version),
-        )?;
         let authorization_hash = digest(
             canonicalize_json(
                 &serde_json::to_value(&request.authorization)
@@ -420,9 +414,7 @@ pub(super) async fn checkpoint(
         )
     })?;
     result.map(Json).map_err(|message| {
-        let (status, code) = if message == "Writer upgrade required" || message == "Unsupported writer version" {
-            (StatusCode::UPGRADE_REQUIRED, "writer_upgrade_required")
-        } else if message.starts_with("Checkpoint inventory changed:") { (StatusCode::CONFLICT, "checkpoint_conflict") }
+        let (status, code) = if message.starts_with("Checkpoint inventory changed:") { (StatusCode::CONFLICT, "checkpoint_conflict") }
             else if message.contains("owner") || message.contains("device") || message.contains("signature") || message.contains("access") || message.contains("Scope unavailable") { (StatusCode::FORBIDDEN, "checkpoint_forbidden") }
             else if message.contains("binding") || message.contains("expired") || message.contains("Invalid object") || message.contains("Invalid encrypted") { (StatusCode::BAD_REQUEST, "checkpoint_invalid") }
             else { (StatusCode::SERVICE_UNAVAILABLE, "checkpoint_unavailable") };

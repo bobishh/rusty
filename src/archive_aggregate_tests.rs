@@ -16,7 +16,7 @@ async fn leaf(
     request_id: &str,
 ) -> Value {
     assert_eq!(
-        upload(origin, object, WRITE_TOKEN, 2).await.status(),
+        upload(origin, object, WRITE_TOKEN, "").await.status(),
         StatusCode::OK
     );
     let response = client

@@ -43,25 +43,16 @@ fn checkpoint_fixture() -> (PathBuf, BlindStore, ResourceOwner, Value) {
 // checkpoint preserves those bytes and accounts for them in the shared quota.
 #[test]
 fn checkpoint_keeps_attachment_bytes_and_respects_combined_retained_capacity() {
-    let (directory, mut store, trusted, mut request) = checkpoint_fixture();
-    set_scope_writer_floor_for_test(&store, "opaque-scope", 2);
-    let mut authorization = request["authorization"]["payload"].clone();
-    authorization["writerVersion"] = json!(2);
-    let device_id = request["deviceId"].as_str().unwrap();
-    request["authorization"] = serde_json::to_value(
-        sign_json_envelope(&[32; 32], authorization, device_id, "MATCH/1").unwrap(),
-    )
-    .unwrap();
-    let mut blob = encrypted_fixture();
-    blob.nonce = URL_SAFE_NO_PAD.encode([8; 12]);
-    let blob_id = blob.id().unwrap();
+    let (directory, mut store, trusted, request) = checkpoint_fixture();
+    let blob = [81; 128];
+    let blob_id = digest(b"checkpoint blob chunk");
     store
-        .save_blob_for_writer(
+        .save_blob_chunk(
             "opaque-scope",
             &"w".repeat(43),
-            blob.clone(),
+            &blob_id,
+            &blob,
             "blob-before-checkpoint",
-            2,
         )
         .unwrap();
     let replacement = json!({"sequence":3,"objectId":request["authorization"]["payload"]["objectId"],
@@ -93,53 +84,29 @@ fn checkpoint_keeps_attachment_bytes_and_respects_combined_retained_capacity() {
         )
         .unwrap();
     assert_eq!(store.objects("opaque-scope").unwrap().len(), 1);
-    let path = directory.join(format!("scopes/opaque-scope/blobs/{blob_id}.json"));
-    assert_eq!(
-        serde_json::from_slice::<BlindObject>(&fs::read(&path).unwrap()).unwrap(),
-        blob
-    );
+    let path = directory.join(format!("scopes/opaque-scope/blob-chunks/{blob_id}"));
+    assert_eq!(fs::read(&path).unwrap(), blob);
     drop(store);
     let restarted = BlindStore::open(directory.clone()).unwrap();
     assert_eq!(restarted.objects("opaque-scope").unwrap().len(), 1);
-    assert_eq!(
-        serde_json::from_slice::<BlindObject>(&fs::read(path).unwrap()).unwrap(),
-        blob
-    );
+    assert_eq!(fs::read(path).unwrap(), blob);
     drop(restarted);
     fs::remove_dir_all(directory).unwrap();
 }
 
-fn set_checkpoint_writer_v2(request: &mut Value) {
-    let mut authorization = request["authorization"]["payload"].clone();
-    authorization["writerVersion"] = json!(2);
-    request["authorization"] = serde_json::to_value(
-        sign_json_envelope(
-            &[32; 32],
-            authorization,
-            request["deviceId"].as_str().unwrap(),
-            "MATCH/1",
-        )
-        .unwrap(),
-    )
-    .unwrap();
-}
-
 #[test]
 fn archive_objects_survive_signed_checkpoint_pruning_and_restart() {
-    let (directory, store, trusted, mut request) = checkpoint_fixture();
-    set_scope_writer_floor_for_test(&store, "opaque-scope", 2);
-    set_checkpoint_writer_v2(&mut request);
+    let (directory, store, trusted, request) = checkpoint_fixture();
 
     let mut archive = encrypted_fixture();
     archive.nonce = URL_SAFE_NO_PAD.encode([21u8; 12]);
     let archive_id = archive.id().unwrap();
     let receipt = store
-        .save_archive_for_writer(
+        .save_archive(
             "opaque-scope",
             &"w".repeat(43),
             archive.clone(),
             "archive-before-checkpoint-0001",
-            2,
         )
         .unwrap();
     assert_eq!(receipt.payload["objectId"], archive_id);
@@ -176,20 +143,17 @@ fn archive_objects_survive_signed_checkpoint_pruning_and_restart() {
 
 #[test]
 fn archives_consume_shared_capacity_and_reduce_checkpoint_retention_budget() {
-    let (directory, mut store, trusted, mut request) = checkpoint_fixture();
-    set_scope_writer_floor_for_test(&store, "opaque-scope", 2);
-    set_checkpoint_writer_v2(&mut request);
+    let (directory, mut store, trusted, request) = checkpoint_fixture();
 
     let mut archive = encrypted_fixture();
     archive.nonce = URL_SAFE_NO_PAD.encode([22u8; 12]);
     let archive_id = archive.id().unwrap();
     store
-        .save_archive_for_writer(
+        .save_archive(
             "opaque-scope",
             &"w".repeat(43),
             archive,
             "archive-for-capacity-0001",
-            2,
         )
         .unwrap();
     let archive_path = directory.join(format!("scopes/opaque-scope/archives/{archive_id}.json"));
@@ -201,12 +165,11 @@ fn archives_consume_shared_capacity_and_reduce_checkpoint_retention_budget() {
     second_archive.nonce = URL_SAFE_NO_PAD.encode([23u8; 12]);
     assert!(
         store
-            .save_archive_for_writer(
+            .save_archive(
                 "opaque-scope",
                 &"w".repeat(43),
                 second_archive,
                 "archive-over-capacity-001",
-                2,
             )
             .is_err(),
         "archive namespace must share scope quota with snapshots and attachments"
@@ -244,37 +207,35 @@ fn archives_consume_shared_capacity_and_reduce_checkpoint_retention_budget() {
 }
 
 #[tokio::test]
-async fn checkpoint_requires_signed_current_writer_version_before_cleanup() {
-    let (directory, store, _trusted, mut request) = checkpoint_fixture();
-    set_scope_writer_floor_for_test(&store, "opaque-scope", 2);
+async fn checkpoint_rejects_retired_writer_selector_before_cleanup() {
+    let (directory, store, _trusted, request) = checkpoint_fixture();
     let app = router(store.clone(), "https://rusty.example".into(), vec![]).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = reqwest::Client::new();
     let endpoint = format!("{origin}/v2/scopes/opaque-scope/checkpoint");
-    let old = client
-        .post(&endpoint)
-        .bearer_auth("w".repeat(43))
-        .json(&request)
-        .send()
-        .await
+    for version in [1, 2] {
+        let mut obsolete_request = request.clone();
+        let mut authorization = request["authorization"]["payload"].clone();
+        authorization["writerVersion"] = json!(version);
+        let device_id = request["deviceId"].as_str().unwrap();
+        obsolete_request["authorization"] = serde_json::to_value(
+            sign_json_envelope(&[32; 32], authorization, device_id, "MATCH/1").unwrap(),
+        )
         .unwrap();
-    assert_eq!(old.status(), StatusCode::UPGRADE_REQUIRED);
-    assert_eq!(
-        old.json::<Value>().await.unwrap()["code"],
-        "writer_upgrade_required"
-    );
-    assert_eq!(store.objects("opaque-scope").unwrap().len(), 2);
-    assert!(store.checkpoint_manifest("opaque-scope").unwrap().is_none());
+        let old = client
+            .post(&endpoint)
+            .bearer_auth("w".repeat(43))
+            .json(&obsolete_request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(old.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(store.objects("opaque-scope").unwrap().len(), 2);
+        assert!(store.checkpoint_manifest("opaque-scope").unwrap().is_none());
+    }
 
-    let mut authorization = request["authorization"]["payload"].clone();
-    authorization["writerVersion"] = json!(2);
-    let device_id = request["deviceId"].as_str().unwrap();
-    request["authorization"] = serde_json::to_value(
-        sign_json_envelope(&[32; 32], authorization, device_id, "MATCH/1").unwrap(),
-    )
-    .unwrap();
     let current = client
         .post(&endpoint)
         .bearer_auth("w".repeat(43))
@@ -899,9 +860,7 @@ async fn owner_checkpoint_prunes_confirmed_frontier_retries_and_preserves_concur
     let racing_id = racing.id().unwrap();
     let upload_endpoint = format!("{origin}/v2/scopes/opaque-scope/objects/{racing_id}");
     let stale = client
-        .put(format!(
-            "{upload_endpoint}?writerVersion=2&observedSequence=2"
-        ))
+        .put(format!("{upload_endpoint}?observedSequence=2"))
         .bearer_auth("w".repeat(43))
         .header("x-rusty-request-id", "racing-stale")
         .json(&racing)
@@ -920,9 +879,7 @@ async fn owner_checkpoint_prunes_confirmed_frontier_retries_and_preserves_concur
     assert_eq!(store.objects("opaque-scope").unwrap().len(), 1);
 
     let current = client
-        .put(format!(
-            "{upload_endpoint}?writerVersion=2&observedSequence=3"
-        ))
+        .put(format!("{upload_endpoint}?observedSequence=3"))
         .bearer_auth("w".repeat(43))
         .header("x-rusty-request-id", "racing-current")
         .json(&racing)
@@ -936,7 +893,7 @@ async fn owner_checkpoint_prunes_confirmed_frontier_retries_and_preserves_concur
         current.text().await.unwrap()
     );
     let current_receipt: SignedEnvelope<Value> = client
-        .put(format!("{upload_endpoint}?writerVersion=2"))
+        .put(format!("{upload_endpoint}"))
         .bearer_auth("w".repeat(43))
         .header("x-rusty-request-id", "racing-retry")
         .json(&racing)
@@ -952,7 +909,9 @@ async fn owner_checkpoint_prunes_confirmed_frontier_retries_and_preserves_concur
     legacy.nonce = URL_SAFE_NO_PAD.encode([7u8; 12]);
     let legacy_id = legacy.id().unwrap();
     let unsafe_sequence = client
-        .put(format!("{origin}/v2/scopes/opaque-scope/objects/{legacy_id}?writerVersion=2&observedSequence=9007199254740992"))
+        .put(format!(
+            "{origin}/v2/scopes/opaque-scope/objects/{legacy_id}?observedSequence=9007199254740992"
+        ))
         .bearer_auth("w".repeat(43))
         .header("x-rusty-request-id", "unsafe-sequence")
         .json(&legacy)
@@ -962,7 +921,7 @@ async fn owner_checkpoint_prunes_confirmed_frontier_retries_and_preserves_concur
     assert_eq!(unsafe_sequence.status(), StatusCode::BAD_REQUEST);
     let legacy_response = client
         .put(format!(
-            "{origin}/v2/scopes/opaque-scope/objects/{legacy_id}?writerVersion=2"
+            "{origin}/v2/scopes/opaque-scope/objects/{legacy_id}"
         ))
         .bearer_auth("w".repeat(43))
         .header("x-rusty-request-id", "legacy-no-sequence")
@@ -1018,7 +977,7 @@ async fn owner_checkpoint_prunes_confirmed_frontier_retries_and_preserves_concur
     )
     .unwrap();
     let revoked_retry = client
-        .put(format!("{upload_endpoint}?writerVersion=2"))
+        .put(format!("{upload_endpoint}"))
         .bearer_auth("w".repeat(43))
         .header("x-rusty-request-id", "revoked-existing-object")
         .json(&racing)

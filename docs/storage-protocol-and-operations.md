@@ -4,9 +4,7 @@ This reference documents the current blind-storage service, its authorization an
 
 - [Storage protocol](#storage-protocol)
   - [Resource management policy](#resource-management-policy)
-  - [Writer compatibility and attachment policy](#writer-compatibility-and-attachment-policy)
   - [Private attachment object namespace](#private-attachment-object-namespace)
-  - [Read-only blob coverage](#read-only-blob-coverage)
   - [Private history archive objects and coverage](#private-history-archive-objects-and-coverage)
   - [Confirmed snapshot retention](#confirmed-snapshot-retention)
 - [Migration](#migration)
@@ -306,90 +304,24 @@ Discovery: `GET /.well-known/mesh-lighthouse`, protocol 2, mode `blind`, `applic
 - `GET /v2/scopes/{scope}/objects/{id}`: read bearer token; encrypted object JSON.
 - `GET /health`: reports blind mode.
 
-### Writer compatibility and attachment policy
-
-Discovery advertises `capabilities.writerPolicy` as `{version: 1,
-maximumWriterVersion: 2}`. Existing scopes load with minimum writer version 1.
-The scope enrollment authorization may include the signed field
-`minimumWriterVersion: 2`; it is part of the device-signed authorization, not an
-outer request field. Omitting it keeps the current minimum. The minimum is
-monotonic: an explicit request for version 1 cannot lower a scope already at
-version 2, and unsupported versions are rejected. A signed policy receipt includes
-`minimumWriterVersion` when the request explicitly sets it or the active minimum
-is above 1; legacy version-1 receipts keep their previous shape.
-
-Snapshot object `PUT` and encrypted blob `PUT` negotiate with the URL query
-`writerVersion=2`. An absent query means legacy writer version 1. Once a scope's
-minimum is 2, an older snapshot or blob writer receives HTTP 426 with
-`code: writer_upgrade_required`; the rejected write creates no receipt or stored
-object. Reads remain available to older clients. Encrypted blob writes also
-require the scope minimum to be 2: a version-1 scope returns HTTP 409 with
-`code: writer_policy_required`, even when the client sends `writerVersion=2`.
-
-Checkpoint authorization may include the signed payload field `writerVersion: 2`;
-omission means version 1. Rusty checks this version against the current scope
-minimum before retry completion or checkpoint cleanup. An older writer receives
-HTTP 426 with `code: writer_upgrade_required`; the rejected checkpoint does not
-append an object, issue a receipt, or prune retained snapshots.
-
 ### Private attachment object namespace
 
-Discovery advertises `capabilities.encryptedBlobs` with `version: 1` and
-`maximumCiphertextBytes: 1048592`. `PUT/GET
-/v2/scopes/{scope}/blobs/{ciphertextId}` uses the existing scope write/read bearer
-tokens, respectively, and the same strict opaque encrypted-object-v1 body. The
-ID is SHA-256 of canonical ciphertext-object JSON. Filename, media type, plaintext
-digest, content keys and file contents must remain inside client encryption.
-The server cannot validate attachment meaning or workspace editing permission.
+Discovery advertises `capabilities.encryptedBlobChunks` with
+`maximumCiphertextBytes: 262160`. `PUT /v2/scopes/{scope}/blob-chunks/{id}`
+accepts raw encrypted bytes with the scope write token and a fresh
+`X-Rusty-Request-Id`. `GET` on the same path uses the read token.
+The SDK derives each chunk ID and verifies ciphertext after download.
+Rusty stores opaque bytes and exposes no attachment inventory.
 
-PUT requires `X-Rusty-Request-Id` and returns a `RUSTY/2` signed
-`blind-blob-storage-receipt@1`: `serviceId`, `scopeId`, `keyEpoch`, `objectId`,
-`policyRevision`, `requestId`. It contains no snapshot sequence. Identical retries
-verify stored bytes and directory durability before issuing a receipt. First
-creation fsyncs both the namespace link and committed object. GET validates the
-stored object's scope and ciphertext hash. Successful responses use `no-store`.
-Denied access returns 403, an authorized missing object 404, capacity exhaustion
-507, and storage/integrity failure 503. Neither endpoint lists plaintext metadata.
+The `RUSTY/2` `blind-blob-chunk-storage-receipt` binds the service, scope,
+chunk ID, SHA-256 ciphertext digest, policy revision, and request ID.
+Rusty verifies exact bytes and directory durability before acknowledging
+a retry. Different bytes for an existing ID fail with 409. Storage access
+uses the current scope policy. Reads of missing chunks return 404.
 
-Blob objects never enter snapshot inventory and are never deleted by snapshot
-checkpoint cleanup. Snapshot, blob, and archive namespaces share
-`RUSTY_MAX_SCOPE_BYTES`; retained blob and archive bytes count toward checkpoint
-capacity and scratch accounting. The blob namespace
-allows at most 16,384 objects per scope and each ciphertext at most 1 MiB plus a
-16-byte GCM tag. No automatic blob deletion is implemented. Old servers do not
-advertise this capability; clients must retain pending uploads and report upgrade
-required rather than claiming complete attachment coverage. A server receipt
-attests opaque object durability; the client must additionally verify the encrypted
-manifest/chunk bindings and current workspace access before reporting completion.
-
-### Read-only blob coverage
-
-Discovery may separately advertise `capabilities.blobCoverage` as
-`{version: 1, maximumObjects: 33}`. This is distinct from `encryptedBlobs`: a
-server can store opaque blobs without supporting a durable coverage proof.
-
-`POST /v2/scopes/{scope}/blob-coverage` uses the scope read bearer. Its exact
-version-1 JSON request contains a URL-safe `requestId` (20–64 characters) and
-1–33 `{objectId,keyEpoch}` entries, strictly sorted by unique ciphertext
-`objectId`; the body is bounded to 16 KiB. Rusty validates each committed object's
-hash and epoch and fsyncs the namespace before returning a signed
-`RUSTY/2` `blind-blob-coverage-receipt`. The receipt binds the service, scope,
-current policy revision, request ID and exact requested object set. This is
-read-only: no blob data or plaintext metadata is returned or changed, and no
-application grant is consulted. A client must verify the service pin and every
-receipt binding. A private locator by itself does not establish durable presence
-of its manifest and chunks. Servers without the advertised capability cannot
-prove cold coverage; clients must report coverage as unsupported or incomplete.
-
-Protocol tests cover malformed batches, missing/corrupt objects, wrong epochs,
-read denial, policy/revocation and injected namespace-fsync failure. The client
-coverage adapter authenticates the manifest, derives the exact chunk set, verifies
-signed coverage without downloading chunk payloads and rechecks live guards.
-Application replication schedules upload and coverage confirmation. Real
-source-closed attachment preview/download passes in Chromium and WebKit. Bounded
-peer-read and cancellation checks include interrupted transfer/reconnect without
-publishing partial bytes. Reload tabs onto the coordinated current frontend/WASM
-cohort: an older cached adapter may ignore the optional stream read bound.
+Chunks and archives share the scope quota with snapshots. Checkpoint
+cleanup only prunes snapshot objects. Each scope can store up to 16,384
+chunks. Chunks have their own namespace and allocate no snapshot sequence.
 
 ### Private history archive objects and coverage
 
@@ -401,7 +333,7 @@ Discovery advertises `capabilities.encryptedArchives` as
 These server capabilities store and attest opaque archive objects; they do not
 enable a workspace baseline protocol.
 
-`PUT /v2/scopes/{scope}/archives/{ciphertextId}?writerVersion=2` uses the scope
+`PUT /v2/scopes/{scope}/archives/{ciphertextId}` uses the scope
 write token and accepts the strict encrypted-object-v1 body, with at most 256 KiB
 plus the 16-byte GCM tag. Scope policy must require writer version 2. The object
 ID is SHA-256 of canonical ciphertext-object JSON. PUT requires
@@ -510,8 +442,7 @@ object prepared before its sequence receives HTTP 409
 `checkpoint_generation_required` before storage changes. An omitted field means
 zero. A byte-identical object already retained remains idempotent after current
 authorization checks. Clients must preserve the original sequence on retries;
-a later cursor cannot reauthorize an older prepared snapshot. This storage
-ordering fence keeps the existing writer policy unchanged.
+a later cursor cannot reauthorize an older prepared snapshot.
 
 The `RUSTY/2` signed receipt has `kind: rusty-snapshot-checkpoint-receipt`,
 `version: 1`, `serviceId`, `scopeId`, `keyEpoch`, `objectId`, `sequence`,

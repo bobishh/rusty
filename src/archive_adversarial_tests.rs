@@ -1,4 +1,4 @@
-use super::blobs::directory_usage;
+use super::blob_chunks::directory_usage;
 use super::tests::{approve_fixture, encrypted_fixture};
 use super::*;
 
@@ -9,7 +9,6 @@ fn adversarial_archive_fixture() -> (PathBuf, BlindStore, BlindObject) {
     ));
     let store = BlindStore::open(path.clone()).unwrap();
     approve_fixture(&store);
-    set_scope_writer_floor_for_test(&store, "opaque-scope", 2);
     (path, store, encrypted_fixture())
 }
 
@@ -23,12 +22,11 @@ fn given_missing_or_malformed_coverage_batch_when_checked_then_reject_without_re
     archive.nonce = URL_SAFE_NO_PAD.encode([31u8; 12]);
     let id = archive.id().unwrap();
     store
-        .save_archive_for_writer(
+        .save_archive(
             "opaque-scope",
             &"w".repeat(43),
             archive,
             "archive-adversarial-save-0001",
-            2,
         )
         .unwrap();
 
@@ -90,12 +88,11 @@ fn given_archive_rename_without_directory_durability_when_retried_then_reuse_exa
     let object_path = directory.join(format!("{id}.json"));
 
     FAILED_DIRECTORY_SYNC.with(|failure| *failure.borrow_mut() = Some(directory.clone()));
-    let first = store.save_archive_for_writer(
+    let first = store.save_archive(
         "opaque-scope",
         &"w".repeat(43),
         archive.clone(),
         "archive-durable-retry-0001",
-        2,
     );
     FAILED_DIRECTORY_SYNC.with(|failure| *failure.borrow_mut() = None);
     assert_eq!(first.unwrap_err(), "Durable storage commit failed");
@@ -107,12 +104,11 @@ fn given_archive_rename_without_directory_durability_when_retried_then_reuse_exa
     assert_eq!(directory_usage(&directory).unwrap().1, 1);
 
     let receipt = store
-        .save_archive_for_writer(
+        .save_archive(
             "opaque-scope",
             &"w".repeat(43),
             archive.clone(),
             "archive-durable-retry-0001",
-            2,
         )
         .unwrap();
     assert_eq!(receipt.payload["objectId"], id);

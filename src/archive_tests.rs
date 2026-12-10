@@ -14,13 +14,12 @@ fn fixture() -> (PathBuf, BlindStore, BlindObject) {
     let path = std::env::temp_dir().join(format!("rusty-archives-{}", rand::random::<u64>()));
     let store = BlindStore::open(path.clone()).unwrap();
     approve_fixture(&store);
-    set_scope_writer_floor_for_test(&store, "opaque-scope", 2);
     (path, store, encrypted_fixture())
 }
-async fn upload(origin: &str, object: &BlindObject, token: &str, writer: u8) -> reqwest::Response {
+async fn upload(origin: &str, object: &BlindObject, token: &str, query: &str) -> reqwest::Response {
     reqwest::Client::new()
         .put(format!(
-            "{origin}/v2/scopes/opaque-scope/archives/{}?writerVersion={writer}",
+            "{origin}/v2/scopes/opaque-scope/archives/{}{query}",
             object.id().unwrap()
         ))
         .bearer_auth(token)
@@ -55,7 +54,7 @@ async fn given_opaque_archive_when_uploaded_and_retried_after_restart_then_retur
         discovery["capabilities"].get("historyBaselines").is_none(),
         "Storage support must not advertise baseline activation"
     );
-    let response = upload(&origin, &object, &"w".repeat(43), 2).await;
+    let response = upload(&origin, &object, &"w".repeat(43), "").await;
     let status = response.status();
     let headers = response.headers().clone();
     let body = response.text().await.unwrap();
@@ -83,7 +82,7 @@ async fn given_opaque_archive_when_uploaded_and_retried_after_restart_then_retur
     drop(store);
     let reopened = BlindStore::open(path.clone()).unwrap();
     let (origin, task) = server(reopened.clone()).await;
-    let response = upload(&origin, &object, &"w".repeat(43), 2).await;
+    let response = upload(&origin, &object, &"w".repeat(43), "").await;
     assert_eq!(response.status(), StatusCode::OK);
     let retry: SignedEnvelope<Value> = response.json().await.unwrap();
     assert_eq!(retry, receipt);
@@ -110,39 +109,47 @@ async fn given_opaque_archive_when_uploaded_and_retried_after_restart_then_retur
 }
 
 #[tokio::test]
-async fn given_archive_namespace_when_tokens_versions_and_chunk_sizes_are_wrong_then_reject_without_changing_prior_evidence()
+async fn given_archive_namespace_when_tokens_queries_and_chunk_sizes_are_wrong_then_reject_without_changing_prior_evidence()
  {
     let (path, store, object) = fixture();
     let (origin, task) = server(store.clone()).await;
     assert_eq!(
-        upload(&origin, &object, &"w".repeat(43), 2).await.status(),
+        upload(&origin, &object, &"w".repeat(43), "").await.status(),
         StatusCode::OK
     );
     for token in ["invalid".to_owned(), "r".repeat(43)] {
         assert_eq!(
-            upload(&origin, &object, &token, 2).await.status(),
+            upload(&origin, &object, &token, "").await.status(),
             StatusCode::FORBIDDEN
         );
     }
-    assert_eq!(
-        upload(&origin, &object, &"w".repeat(43), 1).await.status(),
-        StatusCode::UPGRADE_REQUIRED
-    );
+    for query in ["?writerVersion=1", "?writerVersion=2"] {
+        assert_eq!(
+            upload(&origin, &object, &"w".repeat(43), query)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
     let mut maximum = object.clone();
     maximum.ciphertext = URL_SAFE_NO_PAD.encode(vec![17; 256 * 1024 + 16]);
     assert_eq!(
-        upload(&origin, &maximum, &"w".repeat(43), 2).await.status(),
+        upload(&origin, &maximum, &"w".repeat(43), "")
+            .await
+            .status(),
         StatusCode::OK
     );
     maximum.ciphertext = URL_SAFE_NO_PAD.encode(vec![17; 256 * 1024 + 17]);
     assert_eq!(
-        upload(&origin, &maximum, &"w".repeat(43), 2).await.status(),
+        upload(&origin, &maximum, &"w".repeat(43), "")
+            .await
+            .status(),
         StatusCode::BAD_REQUEST
     );
     let mut noncanonical = object.clone();
     noncanonical.nonce.push('=');
     assert_eq!(
-        upload(&origin, &noncanonical, &"w".repeat(43), 2)
+        upload(&origin, &noncanonical, &"w".repeat(43), "")
             .await
             .status(),
         StatusCode::BAD_REQUEST
@@ -166,7 +173,7 @@ async fn given_archive_coverage_request_when_every_named_object_is_durable_then_
     let (path, store, object) = fixture();
     let (origin, task) = server(store.clone()).await;
     assert_eq!(
-        upload(&origin, &object, &"w".repeat(43), 2).await.status(),
+        upload(&origin, &object, &"w".repeat(43), "").await.status(),
         StatusCode::OK
     );
     let request = json!({"version":1,"requestId":"archive-coverage-request-0001",
@@ -216,7 +223,7 @@ async fn given_archive_coverage_request_when_every_named_object_is_durable_then_
     );
     let blob = client
         .get(format!(
-            "{origin}/v2/scopes/opaque-scope/blobs/{}",
+            "{origin}/v2/scopes/opaque-scope/blob-chunks/{}",
             object.id().unwrap()
         ))
         .bearer_auth("r".repeat(43))
