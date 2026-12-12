@@ -437,7 +437,9 @@ retained object must fit the configured quota. Old objects are never deleted
 before the new checkpoint is durable.
 
 Snapshot uploads include `observedSequence`, the admitted inventory cursor saved
-with their original outbox ciphertext and request. After a checkpoint, a new
+with their original outbox ciphertext and request. Rusty accepts the legacy
+`writerVersion` query parameter on object uploads for compatibility with queued
+requests and uses the same write rules for all clients. After a checkpoint, a new
 object prepared before its sequence receives HTTP 409
 `checkpoint_generation_required` before storage changes. An omitted field means
 zero. A byte-identical object already retained remains idempotent after current

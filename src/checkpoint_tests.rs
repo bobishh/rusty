@@ -860,7 +860,9 @@ async fn owner_checkpoint_prunes_confirmed_frontier_retries_and_preserves_concur
     let racing_id = racing.id().unwrap();
     let upload_endpoint = format!("{origin}/v2/scopes/opaque-scope/objects/{racing_id}");
     let stale = client
-        .put(format!("{upload_endpoint}?observedSequence=2"))
+        .put(format!(
+            "{upload_endpoint}?writerVersion=2&observedSequence=2"
+        ))
         .bearer_auth("w".repeat(43))
         .header("x-rusty-request-id", "racing-stale")
         .json(&racing)
@@ -879,7 +881,9 @@ async fn owner_checkpoint_prunes_confirmed_frontier_retries_and_preserves_concur
     assert_eq!(store.objects("opaque-scope").unwrap().len(), 1);
 
     let current = client
-        .put(format!("{upload_endpoint}?observedSequence=3"))
+        .put(format!(
+            "{upload_endpoint}?writerVersion=2&observedSequence=3"
+        ))
         .bearer_auth("w".repeat(43))
         .header("x-rusty-request-id", "racing-current")
         .json(&racing)

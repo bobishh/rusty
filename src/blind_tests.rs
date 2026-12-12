@@ -2281,7 +2281,7 @@ fn signed_scope_request(
 }
 
 #[tokio::test]
-async fn object_upload_uses_observed_sequence_without_a_writer_selector() {
+async fn object_upload_ignores_legacy_writer_version_and_rejects_unknown_parameters() {
     let directory =
         std::env::temp_dir().join(format!("rusty-object-upload-{}", rand::random::<u64>()));
     let store = BlindStore::open(directory.clone()).unwrap();
@@ -2308,16 +2308,20 @@ async fn object_upload_uses_observed_sequence_without_a_writer_selector() {
             .json(&object)
             .send()
     };
-    assert_eq!(
-        upload("?observedSequence=0").await.unwrap().status(),
-        StatusCode::OK
-    );
-    for query in ["?writerVersion=1", "?writerVersion=2"] {
-        assert_eq!(
-            upload(query).await.unwrap().status(),
-            StatusCode::BAD_REQUEST
-        );
+    for query in [
+        "?writerVersion=1",
+        "?writerVersion=2",
+        "?observedSequence=0",
+    ] {
+        let response = upload(query).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let receipt: SignedEnvelope<Value> = response.json().await.unwrap();
+        assert_eq!(receipt.payload["sequence"], 1);
     }
+    assert_eq!(
+        upload("?unknown=1").await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
     assert_eq!(store.objects("opaque-scope").unwrap().len(), 1);
     server.abort();
     let _ = server.await;

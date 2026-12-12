@@ -143,6 +143,9 @@ fn scope_snapshot_contains(
 struct ObjectUploadQuery {
     #[serde(default)]
     observed_sequence: u64,
+    // Existing replicas still send this parameter on queued object uploads.
+    #[serde(rename = "writerVersion")]
+    _legacy_writer_version: Option<u8>,
 }
 fn digest(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(bytes))
