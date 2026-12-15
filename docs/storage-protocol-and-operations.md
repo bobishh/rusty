@@ -126,8 +126,10 @@ or silently adopting an unrelated policy revision.
 
 ### Opaque Identity catalog access
 
-Discovery advertises `capabilities.identityCatalogAccess` with version `1`, at
-most eight entries, a 384 KiB response limit, and a 48 KiB ciphertext limit.
+Discovery advertises `capabilities.identityCatalogAccess` with publication
+version `1`, `listVersion: 2`, up to eight entries per response, a 384 KiB
+response limit, and a 48 KiB encoded ciphertext limit. The response limits do
+not restrict how many catalogs a recipient can store.
 `PUT /v2/identity/catalog-access` accepts an application-origin-bound signed
 publication from a current, active application device. The publication carries
 the request-v3/approval-v5 proof and its public service-pin list needed to
@@ -137,10 +139,14 @@ current Identity authority, then stores only the signed envelope and
 Rusty-signed receipt. Ciphertext remains opaque to Rusty.
 
 `POST /v2/identity/catalog-access/request` accepts a short-lived, challenge-bound
-request signed by the recipient's current active manager device. Rusty returns
-the recipient's bounded catalog list, sorted by catalog ID, and a signed receipt
-binding the request and list hash. This read rechecks current Identity authority
-and writes no control-plane state. If the recipient has no entries but another
+request signed by the recipient's current active manager device. A version 2
+request includes `afterCatalogId`, initially `null`. Rusty returns a page sorted
+by catalog ID and signs the request hash, page hash, and `nextCatalogId`. The
+client uses that last returned ID in its next signed request and stops when the
+cursor is `null`. Each page reads the current catalog and rechecks Identity
+authority. A version 1 request still returns the complete list when it fits in
+one response, and otherwise returns unavailable. Reads write no control-plane
+state. If the recipient has no entries but another
 active manager has a valid publication for the same person and exact application
 origin, Rusty returns HTTP `503` with code `catalog_access_pending`. The client
 may retry that same signed request while it remains current and unexpired; it

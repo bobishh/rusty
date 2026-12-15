@@ -1,12 +1,13 @@
 //! Opaque encrypted Identity catalog access, independent of workspace storage tokens.
 use super::*;
 use crate::identity_authority::VerifiedIdentityAuthorityView;
+use std::collections::BTreeSet;
 
 pub(super) const PUBLISH_MAX_BYTES: usize = 128 * 1024;
 const CIPHERTEXT_MAX_BYTES: usize = 48 * 1024;
 pub(super) const LIST_REQUEST_MAX_BYTES: usize = 16 * 1024;
-const LIST_MAX_ENTRIES: usize = 8;
-const LIST_MAX_BYTES: usize = 384 * 1024;
+pub(super) const LIST_PAGE_ENTRIES: usize = 8;
+pub(super) const LIST_MAX_BYTES: usize = 384 * 1024;
 const MAX_ORIGIN_BYTES: usize = 512;
 const MAX_PIN_COUNT: usize = 64;
 const LIST_TTL_MS: u64 = 120_000;
@@ -801,6 +802,45 @@ fn catalog_entry_path(store: &BlindStore, binding: &PublicationBinding) -> PathB
     .join(format!("{}.json", binding.catalog_id))
 }
 
+fn catalog_page_ids(directory: &Path, after: Option<&str>) -> CatalogResult<BTreeSet<String>> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(_) => {
+            return reject(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Catalog storage unavailable",
+            );
+        }
+    };
+    let mut ids = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| {
+            CatalogAccessError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Catalog storage unavailable",
+            )
+        })?;
+        let name = entry.file_name();
+        let id = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".json"))
+            .filter(|id| valid_id(id))
+            .ok_or(CatalogAccessError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Catalog storage index is invalid",
+            ))?;
+        if after.is_some_and(|after| id <= after) {
+            continue;
+        }
+        ids.insert(id.to_owned());
+        if ids.len() > LIST_PAGE_ENTRIES + 1 {
+            ids.pop_last();
+        }
+    }
+    Ok(ids)
+}
+
 fn ensure_durable_catalog_directory(
     store: &BlindStore,
     binding: &PublicationBinding,
@@ -1050,67 +1090,6 @@ impl BlindStore {
             );
         }
         ensure_durable_catalog_directory(self, &binding)?;
-        let directory = path.parent().ok_or(CatalogAccessError(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Catalog storage unavailable",
-        ))?;
-        let entries = match fs::read_dir(directory) {
-            Ok(entries) => entries.count(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(_) => {
-                return reject(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Catalog storage unavailable",
-                );
-            }
-        };
-        if entries == 0 || !path.exists() {
-            if entries >= LIST_MAX_ENTRIES {
-                return reject(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "Catalog list entry limit reached",
-                );
-            }
-        }
-        let mut total_bytes = bytes.len();
-        match fs::read_dir(directory) {
-            Ok(entries) => {
-                for entry in entries {
-                    let entry = entry.map_err(|_| {
-                        CatalogAccessError(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "Catalog storage unavailable",
-                        )
-                    })?;
-                    if entry.path() == path {
-                        continue;
-                    }
-                    let len = entry
-                        .metadata()
-                        .map_err(|_| {
-                            CatalogAccessError(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "Catalog storage unavailable",
-                            )
-                        })?
-                        .len() as usize;
-                    total_bytes = total_bytes.saturating_add(len);
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => {
-                return reject(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Catalog storage unavailable",
-                );
-            }
-        }
-        if total_bytes > LIST_MAX_BYTES {
-            return reject(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "Catalog list byte limit reached",
-            );
-        }
         atomic_write(&path, &bytes).map_err(|_| {
             CatalogAccessError(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1124,10 +1103,7 @@ impl BlindStore {
         &self,
         request: SignedEnvelope<Value>,
         origin: &str,
-    ) -> CatalogResult<(
-        Vec<SignedEnvelope<Value>>,
-        SignedEnvelope<CatalogListReceipt>,
-    )> {
+    ) -> CatalogResult<(Vec<SignedEnvelope<Value>>, SignedEnvelope<Value>)> {
         let _guard = self.lock.lock().map_err(|_| {
             CatalogAccessError(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1137,27 +1113,41 @@ impl BlindStore {
         let value = serde_json::to_value(&request).map_err(|_| {
             CatalogAccessError(StatusCode::BAD_REQUEST, "Invalid catalog list request")
         })?;
-        if !envelope_shape(&value)
-            || !exact_keys(
-                &request.payload,
-                &[
-                    "kind",
-                    "version",
-                    "serviceId",
-                    "personId",
-                    "applicationOrigin",
-                    "recipientDeviceId",
-                    "recipientPublicKeyId",
-                    "recipientPublicKey",
-                    "challenge",
-                    "issuedAt",
-                    "expiresAt",
-                ],
-            )
-        {
+        let mut keys = vec![
+            "kind",
+            "version",
+            "serviceId",
+            "personId",
+            "applicationOrigin",
+            "recipientDeviceId",
+            "recipientPublicKeyId",
+            "recipientPublicKey",
+            "challenge",
+            "issuedAt",
+            "expiresAt",
+        ];
+        let payload = &request.payload;
+        let paged = match payload["version"].as_u64() {
+            Some(1) => false,
+            Some(2) => true,
+            _ => {
+                return reject(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid catalog list request version",
+                );
+            }
+        };
+        if paged {
+            keys.push("afterCatalogId");
+        }
+        if !envelope_shape(&value) || !exact_keys(payload, &keys) {
             return reject(StatusCode::BAD_REQUEST, "Invalid catalog list request");
         }
-        let payload = &request.payload;
+        let after = match &payload["afterCatalogId"] {
+            Value::Null => None,
+            Value::String(id) if valid_id(id) => Some(id.as_str()),
+            _ => return reject(StatusCode::BAD_REQUEST, "Invalid catalog page cursor"),
+        };
         let person_id = payload["personId"]
             .as_str()
             .filter(|id| valid_id(id))
@@ -1224,7 +1214,6 @@ impl BlindStore {
                 "Invalid catalog challenge",
             ))?;
         if payload["kind"] != "mesh-identity-catalog-access-list-request"
-            || payload["version"] != 1
             || payload["serviceId"] != service_id
             || !canonical_origin(application_origin)
             || issued_at > MAX_SAFE_JS_INTEGER
@@ -1322,77 +1311,66 @@ impl BlindStore {
             return reject(StatusCode::FORBIDDEN, "Identity manager is revoked");
         }
         let directory = catalog_directory(self, person_id, application_origin, recipient_device_id);
-        let mut rows = Vec::<(String, SignedEnvelope<Value>)>::new();
-        if directory.exists() {
-            let entries = fs::read_dir(&directory).map_err(|_| {
-                CatalogAccessError(
+        let ids = catalog_page_ids(&directory, after)?;
+        let mut page_incomplete = ids.len() > LIST_PAGE_ENTRIES;
+        let binding = PublicationBinding {
+            service_id: service_id.clone(),
+            publisher_device_id: String::new(),
+            person_id: person_id.into(),
+            application_origin: application_origin.into(),
+            catalog_id: String::new(),
+            source_revision: 0,
+            recipient_device_id: recipient_device_id.into(),
+            recipient_public_key_id: recipient_key_id.into(),
+            recipient_public_key: recipient_public_key.into(),
+        };
+        let mut envelopes = Vec::new();
+        let mut last = None;
+        // Reserve room for the signed receipt and response framing.
+        let mut bytes_remaining = LIST_MAX_BYTES - LIST_REQUEST_MAX_BYTES;
+        for id in ids.into_iter().take(LIST_PAGE_ENTRIES) {
+            let path = directory.join(format!("{id}.json"));
+            if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+                return reject(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "Catalog storage unavailable",
-                )
-            })?;
-            for entry in entries {
-                let entry = entry.map_err(|_| {
+                    "Catalog storage index is invalid",
+                );
+            }
+            let stored = load_stored(&path, self, Some(&binding))?.ok_or(CatalogAccessError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Catalog storage entry disappeared",
+            ))?;
+            if stored.receipt.payload.catalog_id != id {
+                return reject(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Catalog storage path binding failure",
+                );
+            }
+            let bytes = serde_json::to_vec(&stored.envelope)
+                .map_err(|_| {
                     CatalogAccessError(
                         StatusCode::SERVICE_UNAVAILABLE,
-                        "Catalog storage unavailable",
+                        "Catalog response unavailable",
                     )
-                })?;
-                if !entry
-                    .file_type()
-                    .map_err(|_| {
-                        CatalogAccessError(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "Catalog storage unavailable",
-                        )
-                    })?
-                    .is_file()
-                {
-                    return reject(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Catalog storage index is invalid",
-                    );
-                }
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let catalog_id = name
-                    .strip_suffix(".json")
-                    .filter(|id| valid_id(id))
-                    .ok_or(CatalogAccessError(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Catalog storage index is invalid",
-                    ))?
-                    .to_owned();
-                let binding = PublicationBinding {
-                    service_id: service_id.clone(),
-                    publisher_device_id: String::new(),
-                    person_id: person_id.into(),
-                    application_origin: application_origin.into(),
-                    catalog_id: String::new(),
-                    source_revision: 0,
-                    recipient_device_id: recipient_device_id.into(),
-                    recipient_public_key_id: recipient_key_id.into(),
-                    recipient_public_key: recipient_public_key.into(),
-                };
-                let stored =
-                    load_stored(&entry.path(), self, Some(&binding))?.ok_or(CatalogAccessError(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Catalog storage entry disappeared",
-                    ))?;
-                if stored.receipt.payload.catalog_id != catalog_id {
-                    return reject(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Catalog storage path binding failure",
-                    );
-                }
-                rows.push((catalog_id, stored.envelope));
-                if rows.len() > LIST_MAX_ENTRIES {
-                    return reject(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Catalog storage exceeds its entry limit",
-                    );
-                }
+                })?
+                .len()
+                + 1;
+            if bytes > bytes_remaining {
+                page_incomplete = true;
+                break;
             }
+            bytes_remaining -= bytes;
+            envelopes.push(stored.envelope);
+            last = Some(id);
         }
-        if rows.is_empty()
+        if page_incomplete && !paged {
+            return reject(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Catalog requires paginated reads",
+            );
+        }
+        if envelopes.is_empty()
+            && after.is_none()
             && other_active_manager_has_catalog(
                 self,
                 &verified,
@@ -1407,11 +1385,6 @@ impl BlindStore {
                 CATALOG_ACCESS_PENDING_MESSAGE,
             ));
         }
-        rows.sort_by(|left, right| left.0.cmp(&right.0));
-        let envelopes = rows
-            .into_iter()
-            .map(|(_, envelope)| envelope)
-            .collect::<Vec<_>>();
         let envelope_values = serde_json::to_value(&envelopes).map_err(|_| {
             CatalogAccessError(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1427,30 +1400,34 @@ impl BlindStore {
         let request_hash = digest_value(&value).map_err(|_| {
             CatalogAccessError(StatusCode::BAD_REQUEST, "Invalid catalog list request")
         })?;
-        let receipt_value = sign_json_envelope(
+        let mut receipt_payload = serde_json::to_value(CatalogListReceipt {
+            kind: "rusty-identity-catalog-access-list-receipt".into(),
+            version: if paged { 2 } else { 1 },
+            service_id,
+            origin: origin.into(),
+            request_hash,
+            person_id: person_id.into(),
+            application_origin: application_origin.into(),
+            recipient_device_id: recipient_device_id.into(),
+            recipient_public_key_id: recipient_key_id.into(),
+            challenge: challenge.into(),
+            envelope_count: envelopes.len() as u8,
+            envelope_list_hash: list_hash,
+            issued_at: now,
+            expires_at,
+        })
+        .map_err(|_| {
+            CatalogAccessError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Catalog receipt unavailable",
+            )
+        })?;
+        if paged {
+            receipt_payload["nextCatalogId"] = json!(last.filter(|_| page_incomplete));
+        }
+        let receipt = sign_json_envelope(
             &self.seed,
-            serde_json::to_value(CatalogListReceipt {
-                kind: "rusty-identity-catalog-access-list-receipt".into(),
-                version: 1,
-                service_id,
-                origin: origin.into(),
-                request_hash,
-                person_id: person_id.into(),
-                application_origin: application_origin.into(),
-                recipient_device_id: recipient_device_id.into(),
-                recipient_public_key_id: recipient_key_id.into(),
-                challenge: challenge.into(),
-                envelope_count: envelopes.len() as u8,
-                envelope_list_hash: list_hash,
-                issued_at: now,
-                expires_at,
-            })
-            .map_err(|_| {
-                CatalogAccessError(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Catalog receipt unavailable",
-                )
-            })?,
+            receipt_payload,
             public_key_id(&self.public_key().map_err(|_| {
                 CatalogAccessError(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -1472,19 +1449,6 @@ impl BlindStore {
                 "Catalog receipt unavailable",
             )
         })?;
-        let receipt: SignedEnvelope<CatalogListReceipt> =
-            serde_json::from_value(serde_json::to_value(receipt_value).map_err(|_| {
-                CatalogAccessError(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Catalog receipt unavailable",
-                )
-            })?)
-            .map_err(|_| {
-                CatalogAccessError(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Catalog receipt unavailable",
-                )
-            })?;
         let response = json!({"envelopes": &envelopes, "receipt": &receipt});
         if serde_json::to_vec(&response).map_or(true, |bytes| bytes.len() > LIST_MAX_BYTES) {
             return reject(

@@ -245,6 +245,24 @@ impl Fixture {
         )
         .unwrap()
     }
+
+    fn page_request(&self, after: Option<&str>) -> Value {
+        let challenge = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+        let legacy = self.list_request(34, &challenge);
+        let mut payload = legacy["payload"].clone();
+        payload["version"] = json!(2);
+        payload["afterCatalogId"] = json!(after);
+        serde_json::to_value(
+            sign_json_envelope(
+                &[34; 32],
+                payload,
+                legacy["signerKeyId"].as_str().unwrap(),
+                "MESH-IDENTITY-CATALOG-ACCESS-REQUEST/1",
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
 }
 
 #[tokio::test]
@@ -465,12 +483,15 @@ async fn given_revoked_recipient_manager_then_catalog_read_is_denied() {
 }
 
 #[tokio::test]
-async fn given_ninth_catalog_for_recipient_then_publication_is_rejected() {
+async fn given_more_than_eight_catalogs_then_manager_reads_every_signed_page() {
     let fixture = Fixture::new().await;
     let url = format!("{}/v2/identity/catalog-access", fixture.url);
-    let ciphertext = URL_SAFE_NO_PAD.encode([99_u8; 32]);
-    for index in 0..8 {
-        let publication = fixture.publisher_envelope(&format!("catalog_{index}"), 1, &ciphertext);
+    let ciphertext = URL_SAFE_NO_PAD.encode([99_u8; 34 * 1024]);
+    let ids = (0..10)
+        .map(|index| format!("catalog_{index:02}"))
+        .collect::<Vec<_>>();
+    for id in ids.iter().rev() {
+        let publication = fixture.publisher_envelope(id, 1, &ciphertext);
         let response = fixture
             .client
             .put(&url)
@@ -480,9 +501,43 @@ async fn given_ninth_catalog_for_recipient_then_publication_is_rejected() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
     }
-    let ninth = fixture.publisher_envelope("catalog_8", 1, &ciphertext);
-    let response = fixture.client.put(&url).json(&ninth).send().await.unwrap();
-    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let list_url = format!("{url}/request");
+    let mut ids_read = Vec::new();
+    let mut after = None::<String>;
+    for _ in 0..10 {
+        let request = fixture.page_request(after.as_deref());
+        let response = fixture
+            .client
+            .post(&list_url)
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        let receipt: SignedEnvelope<Value> =
+            serde_json::from_value(body["receipt"].clone()).unwrap();
+        assert!(
+            verify_signed_envelope(&receipt, &fixture.store().public_key().unwrap(), DOMAIN)
+                .unwrap()
+        );
+        assert_eq!(receipt.payload["version"], 2);
+        ids_read.extend(
+            body["envelopes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["payload"]["catalogId"].as_str().unwrap().to_owned()),
+        );
+        assert!(receipt.payload.get("nextCatalogId").is_some());
+        after = receipt.payload["nextCatalogId"].as_str().map(str::to_owned);
+        if after.is_none() {
+            break;
+        }
+        assert_eq!(after.as_ref(), ids_read.last());
+    }
+    assert!(after.is_none());
+    assert_eq!(ids_read, ids);
 }
 
 impl Drop for Fixture {
