@@ -9,6 +9,7 @@ import tempfile
 
 MODELS = [
     ("BlindUploadRetry", "BlindUploadRetry", None),
+    ("BlindUploadRetryDropsReceipt", "BlindUploadRetry", "Temporal properties were violated"),
     ("BlindUploadRetryVisibleOnly", "BlindUploadRetry", "Invariant ReceiptIsDurableAndCurrentlyAuthorized is violated"),
     ("BlindUploadRetrySkipsPolicy", "BlindUploadRetry", "Invariant ReceiptIsDurableAndCurrentlyAuthorized is violated"),
     ("BlindCheckpoint", "BlindCheckpoint", None),
